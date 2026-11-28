@@ -1,0 +1,4 @@
+# Hosted deployment only: adds the Postgres driver and a production server.
+-r requirements.txt
+psycopg[binary]==3.3.9
+gunicorn==27.0.1
