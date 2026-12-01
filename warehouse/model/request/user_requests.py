@@ -4,6 +4,8 @@ from warehouse.model.constants.user_constants import Role
 from warehouse.security import password_encoder
 
 ASSIGNABLE_ROLES = [Role.AUDITOR, Role.TECHNICIAN]
+USERNAME_PATTERN = r"^[A-Za-z0-9._-]{3,150}$"
+USERNAME_RULE = "3-150 letters, digits, '.', '_' or '-'"
 
 
 def validate_password(value: str) -> str:

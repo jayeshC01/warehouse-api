@@ -34,6 +34,7 @@ class UserAdminTest(AuthTestCase):
         )
         self.assertEqual([u["username"] for u in page["content"]], ["worker3", "worker4"])
         self.assertEqual(self.client.get("/api/users/?size=0").status_code, 400)
+        self.assertEqual(self.client.get(f"/api/users/?page={10**19}").status_code, 400)
 
     def version(self, user) -> int:
         return User.objects.get(pk=user.pk).version

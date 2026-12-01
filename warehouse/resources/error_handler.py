@@ -16,7 +16,11 @@ from warehouse.model.exception.auth_exceptions import (
     LoginLockedException,
     SessionExpiredException,
 )
-from warehouse.model.exception.request_exceptions import IdempotencyKeyReusedException, PayloadTooLargeException
+from warehouse.model.exception.request_exceptions import (
+    IdempotencyKeyReusedException,
+    LengthRequiredException,
+    PayloadTooLargeException,
+)
 from warehouse.model.exception.user_exceptions import (
     AdminAccountProtectedException,
     UserChangedException,
@@ -56,6 +60,7 @@ class ErrorHandler:
             PalletChangedException: self.handle_pallet_changed,
             ShuttleNotFoundException: self.handle_shuttle_not_found,
             PayloadTooLargeException: self.handle_payload_too_large,
+            LengthRequiredException: self.handle_length_required,
             IdempotencyKeyReusedException: self.handle_idempotency_key_reused,
             exceptions.NotAuthenticated: self.handle_not_authenticated,
             exceptions.PermissionDenied: self.handle_access_denied,
@@ -131,11 +136,14 @@ class ErrorHandler:
 
     def handle_validation_failed(self, exc: exceptions.ValidationError):
         detail = exc.detail if isinstance(exc.detail, dict) else {"request": exc.detail}
-        errors = [f"{field}: {messages[0]}" for field, messages in detail.items()]
+        errors = [f"{field}: {_first_message(messages)}" for field, messages in detail.items()]
         return self._error(400, "VALIDATION_FAILED", " ".join(errors))
 
     def handle_payload_too_large(self, exc):
         return self._error(413, "PAYLOAD_TOO_LARGE", "The request body is too large.")
+
+    def handle_length_required(self, exc):
+        return self._error(411, "LENGTH_REQUIRED", "Send the request body with a Content-Length header.")
 
     def handle_idempotency_key_reused(self, exc):
         return self._error(422, "IDEMPOTENCY_KEY_REUSED", "This Idempotency-Key was already used for a different request.")
@@ -171,6 +179,15 @@ class ErrorHandler:
         for name, value in (headers or {}).items():
             response[name] = value
         return response
+
+
+def _first_message(value) -> str:
+    # Field errors are usually a list of strings, but nested serializers give dicts or nested lists
+    while isinstance(value, (list, dict)):
+        if not value:
+            return "Invalid value."
+        value = next(iter(value.values())) if isinstance(value, dict) else value[0]
+    return str(value)
 
 
 error_handler = ErrorHandler()

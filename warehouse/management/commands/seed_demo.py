@@ -5,6 +5,7 @@ accounts, never touches other users, and adds the sample pallets only once.
 """
 
 import os
+import re
 from datetime import datetime, time, timedelta
 
 from django.core.management.base import BaseCommand, CommandError
@@ -15,7 +16,8 @@ from warehouse.model.constants.user_constants import AccountStatus, Role
 from warehouse.model.constants.warehouse_constants import PalletStatus
 from warehouse.model.db.pallet import Pallet
 from warehouse.model.db.user import User
-from warehouse.security import password_encoder
+from warehouse.model.request.user_requests import USERNAME_PATTERN, USERNAME_RULE
+from warehouse.security import password_encoder, token_service
 
 DEMO_ACCOUNTS = [
     (Role.ADMIN, "EVAL_ADMIN_USERNAME", "EVAL_ADMIN_PASSWORD"),
@@ -57,13 +59,17 @@ class Command(BaseCommand):
 
     @transaction.atomic
     def handle(self, *args, **options):
-        missing = [var for _, *names in DEMO_ACCOUNTS for var in names if not os.environ.get(var)]
+        missing = [var for _, *names in DEMO_ACCOUNTS for var in names if not os.environ.get(var, "").strip()]
         if missing:
             raise CommandError("Set these environment variables before seeding: " + ", ".join(missing))
 
         usernames = [os.environ[username_var].strip() for _, username_var, _ in DEMO_ACCOUNTS]
-        if len(set(usernames)) != len(usernames):
-            raise CommandError("The three EVAL_*_USERNAME values must be different.")
+        for (_, username_var, _), username in zip(DEMO_ACCOUNTS, usernames):
+            if not re.match(USERNAME_PATTERN, username):
+                raise CommandError(f"{username_var}: use {USERNAME_RULE}.")
+        # Usernames are unique ignoring case, as in the users table
+        if len({username.lower() for username in usernames}) != len(usernames):
+            raise CommandError("The three EVAL_*_USERNAME values must be different (ignoring case).")
 
         for _, _, password_var in DEMO_ACCOUNTS:
             violations = password_encoder.policy_violations(os.environ[password_var])
@@ -73,19 +79,34 @@ class Command(BaseCommand):
         demo_users = {}
         for (role, _, password_var), username in zip(DEMO_ACCOUNTS, usernames):
             password = os.environ[password_var]
-            user = User.objects.filter(username__iexact=username).first()
-            created = user is None
-            if user:
-                user.version += 1  # Screens showing the old account state are now out of date
-            user = user or User(username=username)
-            user.password_hash = password_encoder.encode(password)
-            user.role = role
-            user.status = AccountStatus.ACTIVE
-            user.save()
+            user = User.objects.select_for_update().filter(username__iexact=username).first()
+            if user is None:
+                user = User.objects.create(
+                    username=username, password_hash=password_encoder.encode(password), role=role,
+                    status=AccountStatus.ACTIVE,
+                )
+                self.stdout.write(f"Created {role} account '{username}'.")
+            else:
+                self._restore(user, password, role)
             demo_users[role] = user
-            self.stdout.write(f"{'Created' if created else 'Updated'} {role} account '{username}'.")
 
         self._seed_sample_pallets(demo_users[Role.TECHNICIAN])
+
+    def _restore(self, user: User, password: str, role: str) -> None:
+        password_changed = not password_encoder.matches(password, user.password_hash)
+        if not password_changed and user.role == role and user.status == AccountStatus.ACTIVE:
+            self.stdout.write(f"{role} account '{user.username}' already up to date.")
+            return
+        if password_changed:
+            user.password_hash = password_encoder.encode(password)
+        user.role = role
+        user.status = AccountStatus.ACTIVE
+        user.version += 1  # Screens showing the old account state are now out of date
+        user.save(update_fields=["password_hash", "role", "status", "version"])
+        if password_changed:
+            # Sessions opened with the old password end, as with a reset through the API
+            token_service.revoke_all(user)
+        self.stdout.write(f"Updated {role} account '{user.username}'.")
 
     def _seed_sample_pallets(self, technician: User) -> None:
         if Pallet.objects.filter(pallet_number__startswith=SAMPLE_PREFIX).exists():

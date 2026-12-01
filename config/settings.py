@@ -51,6 +51,8 @@ if SQLITE_PATH or not DATABASE_URL:
             "ENGINE": "django.db.backends.sqlite3",
             "NAME": SQLITE_PATH or str(BASE_DIR / "db.sqlite3"),
             "OPTIONS": {"timeout": 20, "transaction_mode": "IMMEDIATE"},
+            # A file, not in-memory, so the concurrency tests get real locking between threads
+            "TEST": {"NAME": str(BASE_DIR / "test_db.sqlite3")},
         }
     }
 else:

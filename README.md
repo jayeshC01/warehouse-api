@@ -49,7 +49,7 @@ auditor dashboard with 7-day occupancy history.
 - **Health check** that verifies the database (`/health/`).
 - **Versioned SQL migrations** (Flyway style) and a **re-runnable seed** with demo accounts and sample
   history. → [Database](#database)
-- **Tests and CI**: 51 tests, run by GitHub Actions on SQLite and PostgreSQL. → [Tests](#tests)
+- **Tests and CI**: 60 tests, including threaded concurrency tests, run by GitHub Actions on SQLite and PostgreSQL. → [Tests](#tests)
 
 ## First-time local setup
 
@@ -86,6 +86,8 @@ python manage.py seed_demo
 `migrate` runs the versioned SQL files (tables, the 25 locations, the shuttle). `seed_demo` creates the
 three demo accounts from the `EVAL_*` variables and adds 21 sample pallets with 7 days of history.
 Both are safe to run again: nothing is duplicated and non-demo users and pallets are left alone.
+Re-running `seed_demo` restores a demo account's role and status; if its password changed, the account's
+existing sessions end. The three usernames must differ ignoring case and follow the username rule.
 
 **4. Start the server**
 
@@ -348,7 +350,9 @@ request, `grep "Failed login"` for password guessing. Logging is configured in `
 ## HTTP hardening
 
 - API responses are sent with `Cache-Control: no-store` (they carry tokens and stock data).
-- Request bodies over 64 KB are refused with `413 PAYLOAD_TOO_LARGE` before they are read.
+- Request bodies over 64 KB are refused with `413 PAYLOAD_TOO_LARGE` before they are read. A chunked body
+  (no `Content-Length`) can't be measured up front, so it is refused with `411 LENGTH_REQUIRED`.
+- `page` is capped at 100,000 so a huge value gives `400`, not a database error.
 - Only JSON is accepted and returned. CORS allows only the configured UI origins, the headers
   `Authorization`, `Content-Type`, `Idempotency-Key`, `X-Request-Id`, and lets the UI read
   `X-Request-Id`, `Retry-After` and `Idempotent-Replayed`.
@@ -416,7 +420,7 @@ warehouse-api/
     │   ├── audit_log.py                     audit lines written on commit
     │   └── scheduler.py                     daily cleanup of expired tokens and old idempotency keys
     ├── management/commands/      seed_demo, purge_expired_tokens
-    └── tests/                    test_auth, test_users, test_warehouse, test_dashboard
+    └── tests/                    test_auth, test_users, test_warehouse, test_dashboard, test_concurrency
 ```
 
 A request flows: `request_logging_filter` (request ID) → security and size filters → token filter
@@ -429,7 +433,13 @@ response class → JSON. Any exception on the way ends in the global error handl
 python manage.py test
 ```
 
-51 tests covering login and lockout, roles on every route, user administration, version checks on every
+60 tests covering login and lockout, roles on every route, user administration, version checks on every
 user change, load/unload rules, stale-map unloads, idempotent retries, the dashboard history, seeding and
-the HTTP filters. GitHub Actions
+the HTTP filters.
+
+`test_concurrency` starts two requests at the same moment on separate threads and database connections
+(`TransactionTestCase` with a `threading.Barrier`): two admins changing one user, `ravi` / `RAVI` created
+together, two loads into one cell, a double-clicked load with one idempotency key, and two unloads of one
+pallet. On SQLite the test database is a file (`test_db.sqlite3`, removed afterwards) so threads get real
+locking. GitHub Actions
 (`.github/workflows/tests.yml`) runs them on SQLite and PostgreSQL on every push.

@@ -6,12 +6,15 @@ from unittest import mock
 
 from django.core.cache import cache
 from django.core.management import call_command
+from django.core.management.base import CommandError
 from django.utils import timezone
+from rest_framework.exceptions import ValidationError
 from rest_framework.test import APITestCase
 
 from warehouse.model.constants.user_constants import AccountStatus, Role
 from warehouse.model.db.auth_token import AuthToken
 from warehouse.model.db.user import User
+from warehouse.resources.error_handler import error_handler
 from warehouse.security import login_attempt_guard, password_encoder
 
 PASSWORD = "correct-horse-battery-1"
@@ -182,6 +185,41 @@ class AuthTest(AuthTestCase):
         self.assertEqual((demo.status, demo.role), ("ACTIVE", "TECHNICIAN"))
         self.assertEqual(self.login("demo_technician", "a-new-password-7890").status_code, 200)
         self.assertEqual(self.login("tech1").status_code, 200)
+
+    def test_seed_rerun_ends_old_sessions_only_when_the_password_changes(self):
+        self.seed()
+        old_token = self.login("demo_technician", "technician-pass-123456").json()["token"]
+        version = User.objects.get(username="demo_technician").version
+
+        output = self.seed()
+        self.assertIn("TECHNICIAN account 'demo_technician' already up to date.", output)
+        self.use_token(old_token)
+        self.assertEqual(self.client.get("/api/auth/me/").status_code, 200)
+
+        self.seed(EVAL_TECHNICIAN_PASSWORD="a-new-password-7890")
+        self.assertEqual(User.objects.get(username="demo_technician").version, version + 1)
+        self.assertEqual(self.client.get("/api/auth/me/").status_code, 401)
+
+    def test_seed_rejects_bad_demo_usernames_before_writing(self):
+        for overrides, message in [
+            ({"EVAL_ADMIN_USERNAME": "Demo", "EVAL_AUDITOR_USERNAME": "demo"}, "must be different (ignoring case)"),
+            ({"EVAL_AUDITOR_USERNAME": "   "}, "EVAL_AUDITOR_USERNAME"),
+            ({"EVAL_AUDITOR_USERNAME": "has space"}, "EVAL_AUDITOR_USERNAME: use 3-150"),
+        ]:
+            with self.subTest(overrides=overrides), self.assertRaisesMessage(CommandError, message):
+                self.seed(**overrides)
+        self.assertFalse(User.objects.filter(username__istartswith="demo").exists())
+
+    def test_validation_errors_of_any_shape_become_a_400(self):
+        for detail in [{"field": "plain string"}, {"field": {"nested": ["inner message"]}}, ["top level"], {"field": []}]:
+            with self.subTest(detail=detail):
+                response = error_handler.handle(ValidationError(detail))
+                self.assertEqual(response.status_code, 400)
+
+    def test_chunked_request_body_is_refused(self):
+        response = self.client.post("/api/auth/login/", "{}", content_type="application/json",
+                                    HTTP_TRANSFER_ENCODING="chunked")
+        self.assertEqual((response.status_code, response.json()["code"]), (411, "LENGTH_REQUIRED"))
 
     def test_purge_deletes_only_expired_tokens(self):
         self.token_of(self.technician)
