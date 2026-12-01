@@ -9,6 +9,13 @@ from warehouse.resources.user_resource import (
     UsersResource,
     UserUnblockResource,
 )
+from warehouse.resources.warehouse_resource import (
+    LoadResource,
+    LocationResource,
+    LocationsResource,
+    ShuttleResource,
+    UnloadResource,
+)
 
 urlpatterns = [
     path("", health),
@@ -21,6 +28,11 @@ urlpatterns = [
     path("api/users/<str:user_id>/password/", UserPasswordResource.as_view()),
     path("api/users/<str:user_id>/block/", UserBlockResource.as_view()),
     path("api/users/<str:user_id>/unblock/", UserUnblockResource.as_view()),
+    path("api/locations/", LocationsResource.as_view()),
+    path("api/locations/<str:code>/", LocationResource.as_view()),
+    path("api/locations/<str:code>/load/", LoadResource.as_view()),
+    path("api/locations/<str:code>/unload/", UnloadResource.as_view()),
+    path("api/shuttle/", ShuttleResource.as_view()),
 ]
 
 handler404 = "warehouse.resources.error_handler.not_found"

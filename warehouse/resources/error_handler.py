@@ -21,6 +21,15 @@ from warehouse.model.exception.user_exceptions import (
     UsernameTakenException,
     UserNotFoundException,
 )
+from warehouse.model.exception.warehouse_exceptions import (
+    LocationEmptyException,
+    LocationNotFoundException,
+    LocationOccupiedException,
+    NotAStorageLocationException,
+    PalletAlreadyInStockException,
+    PalletChangedException,
+    ShuttleNotFoundException,
+)
 from warehouse.model.response.error_response import ErrorResponse
 
 logger = logging.getLogger(__name__)
@@ -36,6 +45,13 @@ class ErrorHandler:
             UserNotFoundException: self.handle_user_not_found,
             UsernameTakenException: self.handle_username_taken,
             AdminAccountProtectedException: self.handle_admin_account_protected,
+            LocationNotFoundException: self.handle_location_not_found,
+            NotAStorageLocationException: self.handle_not_a_storage_location,
+            LocationOccupiedException: self.handle_location_occupied,
+            LocationEmptyException: self.handle_location_empty,
+            PalletAlreadyInStockException: self.handle_pallet_already_in_stock,
+            PalletChangedException: self.handle_pallet_changed,
+            ShuttleNotFoundException: self.handle_shuttle_not_found,
             exceptions.NotAuthenticated: self.handle_not_authenticated,
             exceptions.PermissionDenied: self.handle_access_denied,
             exceptions.ValidationError: self.handle_validation_failed,
@@ -83,6 +99,27 @@ class ErrorHandler:
 
     def handle_admin_account_protected(self, exc):
         return self._error(403, "ADMIN_ACCOUNT_PROTECTED", "Admin accounts cannot be changed.")
+
+    def handle_location_not_found(self, exc):
+        return self._error(404, "LOCATION_NOT_FOUND", "Location not found. Use A1 to E5.")
+
+    def handle_not_a_storage_location(self, exc):
+        return self._error(409, "NOT_A_STORAGE_LOCATION", "A1 is the transfer point; pallets can't be stored or unloaded there.")
+
+    def handle_location_occupied(self, exc):
+        return self._error(409, "LOCATION_OCCUPIED", "That location already holds a pallet. Choose a free location.")
+
+    def handle_location_empty(self, exc):
+        return self._error(409, "LOCATION_EMPTY", "That location has no pallet to unload.")
+
+    def handle_pallet_already_in_stock(self, exc: PalletAlreadyInStockException):
+        return self._error(409, "PALLET_ALREADY_IN_STOCK", f"A pallet with that {exc.field} is already in the warehouse.")
+
+    def handle_pallet_changed(self, exc):
+        return self._error(409, "PALLET_CHANGED", "The pallet at that location has changed. Refresh the map and try again.")
+
+    def handle_shuttle_not_found(self, exc):
+        return self._error(404, "SHUTTLE_NOT_FOUND", "No shuttle is configured.")
 
     def handle_validation_failed(self, exc: exceptions.ValidationError):
         detail = exc.detail if isinstance(exc.detail, dict) else {"request": exc.detail}

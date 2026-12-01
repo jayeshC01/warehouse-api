@@ -56,6 +56,31 @@ Set `SQLITE_PATH` to choose the SQLite file (default `./db.sqlite3`). See `.env.
 - Usernames: 3-150 characters, letters, digits, `.`, `_`, `-`, unique ignoring case. Passwords: 12-128
   characters, no spaces.
 
+## Warehouse
+
+The floor is a 5x5 grid, A1 to E5. A1 is the transfer point; the other 24 locations hold one pallet each.
+The 25 locations and the shuttle are inserted by the SQL migrations; `seed_demo` adds 14 sample pallets
+(9 in stock, 5 unloaded) spread over the past 7 days, once.
+
+| Method | Path | Roles | Body |
+|---|---|---|---|
+| GET | `/api/locations/` | All | All 25 locations in row order, each with its pallet or `null` |
+| GET | `/api/locations/{code}/` | All | One location and its pallet |
+| POST | `/api/locations/{code}/load/` | Technician, Admin | `{palletNumber, barcode, productName, quantity}` |
+| POST | `/api/locations/{code}/unload/` | Technician, Admin | `{palletId}` of the pallet the user saw |
+| GET | `/api/shuttle/` | All | `{id, status, batteryPercent}` |
+
+Rules:
+- Loading into an occupied location gives `409 LOCATION_OCCUPIED`; unloading an empty one `409 LOCATION_EMPTY`.
+  A1 can't be loaded or unloaded (`409 NOT_A_STORAGE_LOCATION`).
+- Pallet number and barcode are stored in upper case and must be unique among pallets in stock
+  (`409 PALLET_ALREADY_IN_STOCK`); a pallet can come back after it has been unloaded.
+- Unload sends the id of the pallet shown on the map. If another session has since replaced that pallet,
+  the unload is refused with `409 PALLET_CHANGED` instead of removing a different pallet.
+- Unloaded pallets are kept with status `UNLOADED`, when and by whom; this is the occupancy history.
+- One pallet per location, and unique pallet number/barcode in stock, are enforced by partial unique
+  indexes, so two simultaneous loads can't both succeed.
+
 ## Errors
 
 Every error has the same body, built by `warehouse/resources/error_handler.py`:
@@ -105,7 +130,7 @@ creates them.
 | `warehouse/services/` | Business logic |
 | `warehouse/resources/` | Endpoints, global error handler, health check |
 | `warehouse/config/` | Request logging filter (request ID, access log), daily scheduler |
-| `warehouse/management/commands/` | `seed_demo`, `purge_expired_tokens` |
+| `warehouse/management/commands/` | `seed_demo` (demo accounts and sample pallets), `purge_expired_tokens` |
 
 ## Tests
 
