@@ -1,0 +1,120 @@
+"""
+Global exception handler. Every exception raised while handling a request ends up here and is
+converted to an ErrorResponse; the most specific handler for the exception type is used.
+"""
+
+import logging
+from dataclasses import asdict
+
+from django.db import DatabaseError, IntegrityError
+from django.http import Http404, JsonResponse
+from rest_framework import exceptions
+
+from warehouse.model.exception.auth_exceptions import (
+    AccountBlockedException,
+    InvalidCredentialsException,
+    SessionExpiredException,
+)
+from warehouse.model.response.error_response import ErrorResponse
+
+logger = logging.getLogger(__name__)
+
+
+class ErrorHandler:
+    def __init__(self):
+        self._handlers = {
+            InvalidCredentialsException: self.handle_invalid_credentials,
+            AccountBlockedException: self.handle_account_blocked,
+            SessionExpiredException: self.handle_session_expired,
+            exceptions.NotAuthenticated: self.handle_not_authenticated,
+            exceptions.PermissionDenied: self.handle_access_denied,
+            exceptions.ValidationError: self.handle_validation_failed,
+            exceptions.ParseError: self.handle_malformed_body,
+            exceptions.Throttled: self.handle_throttled,
+            exceptions.NotFound: self.handle_not_found,
+            Http404: self.handle_not_found,
+            IntegrityError: self.handle_data_integrity_violation,
+            DatabaseError: self.handle_database_error,
+            exceptions.APIException: self.handle_other_api_exception,
+            Exception: self.handle_unexpected,
+        }
+
+    def handle(self, exc: Exception) -> JsonResponse:
+        for exc_type in type(exc).__mro__:
+            if exc_type in self._handlers:
+                return self._handlers[exc_type](exc)
+        return self.handle_unexpected(exc)
+
+    def handle_invalid_credentials(self, exc):
+        return self._error(401, "INVALID_CREDENTIALS", "Incorrect username or password.")
+
+    def handle_account_blocked(self, exc):
+        return self._error(401, "ACCOUNT_BLOCKED", "Your account has been blocked. Contact an admin.")
+
+    def handle_session_expired(self, exc):
+        return self._error(401, "SESSION_EXPIRED", "Your session has expired. Please log in again.")
+
+    def handle_not_authenticated(self, exc):
+        return self._error(401, "NOT_AUTHENTICATED", "Authentication required. Please log in.")
+
+    def handle_access_denied(self, exc):
+        return self._error(403, "ACCESS_DENIED", "You do not have permission to perform this action.")
+
+    def handle_validation_failed(self, exc: exceptions.ValidationError):
+        detail = exc.detail if isinstance(exc.detail, dict) else {"request": exc.detail}
+        errors = [f"{field}: {messages[0]}" for field, messages in detail.items()]
+        return self._error(400, "VALIDATION_FAILED", " ".join(errors))
+
+    def handle_malformed_body(self, exc):
+        return self._error(400, "MALFORMED_BODY", "Malformed request body. Please check the request and try again.")
+
+    def handle_throttled(self, exc: exceptions.Throttled):
+        wait = int(exc.wait or 60)
+        return self._error(
+            429, "THROTTLED", f"Too many attempts. Please try again in {wait} seconds.",
+            headers={"Retry-After": str(wait)},
+        )
+
+    def handle_not_found(self, exc):
+        return self._error(404, "NOT_FOUND", "The requested resource does not exist.")
+
+    def handle_other_api_exception(self, exc: exceptions.APIException):
+        # Other framework errors, e.g. 405 and 415
+        return self._error(exc.status_code, exc.default_code.upper(), str(exc.detail))
+
+    def handle_data_integrity_violation(self, exc):
+        logger.warning("Data integrity violation: %s", exc)
+        return self._error(409, "CONFLICT", "The request conflicts with the current data. Refresh and try again.")
+
+    def handle_database_error(self, exc):
+        logger.error("Database error", exc_info=exc)
+        return self._error(503, "SERVICE_UNAVAILABLE", "The database is temporarily unavailable. Please try again later.")
+
+    def handle_unexpected(self, exc):
+        logger.error("Unhandled exception", exc_info=exc)
+        return self._error(500, "SERVER_ERROR", "An unexpected error occurred. Please try again later.")
+
+    def _error(self, status: int, code: str, message: str, headers=None) -> JsonResponse:
+        if status < 500:
+            logger.warning("%s %s: %s", status, code, message)
+        response = JsonResponse(asdict(ErrorResponse(code, message)), status=status)
+        if status == 401:
+            response["WWW-Authenticate"] = "Token"
+        for name, value in (headers or {}).items():
+            response[name] = value
+        return response
+
+
+error_handler = ErrorHandler()
+
+
+def handle_api_exception(exc, context):
+    return error_handler.handle(exc)
+
+
+def not_found(request, exception=None):
+    return error_handler.handle_not_found(exception)
+
+
+def server_error(request):
+    return error_handler.handle_unexpected(None)

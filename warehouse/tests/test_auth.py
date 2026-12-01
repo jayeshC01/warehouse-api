@@ -1,0 +1,150 @@
+import os
+from datetime import timedelta
+from io import StringIO
+from unittest import mock
+
+from django.core.cache import cache
+from django.core.management import call_command
+from django.utils import timezone
+from rest_framework.test import APITestCase
+
+from warehouse.model.constants.user_constants import AccountStatus, Role
+from warehouse.model.db.auth_token import AuthToken
+from warehouse.model.db.user import User
+from warehouse.security import password_encoder
+
+PASSWORD = "correct-horse-battery-1"
+
+
+def create_user(username: str, role: str) -> User:
+    return User.objects.create(
+        username=username, password_hash=password_encoder.encode(PASSWORD), role=role, status=AccountStatus.ACTIVE
+    )
+
+
+class AuthTest(APITestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.admin = create_user("admin1", Role.ADMIN)
+        cls.auditor = create_user("auditor1", Role.AUDITOR)
+        cls.technician = create_user("tech1", Role.TECHNICIAN)
+
+    def setUp(self):
+        cache.clear()
+
+    def login(self, username, password=PASSWORD):
+        return self.client.post("/api/auth/login/", {"username": username, "password": password}, format="json")
+
+    def use_token_of(self, user):
+        response = self.login(user.username)
+        self.assertEqual(response.status_code, 200, response.content)
+        self.use_token(response.json()["token"])
+
+    def use_token(self, token: str | None):
+        self.client.credentials(**({"HTTP_AUTHORIZATION": f"Token {token}"} if token else {}))
+
+
+    def test_correct_login_gives_a_working_token(self):
+        response = self.login("tech1")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["user"]["role"], "TECHNICIAN")
+
+        self.use_token(response.json()["token"])
+        self.assertEqual(self.client.get("/api/auth/me/").json()["username"], "tech1")
+
+    def test_wrong_password_is_refused(self):
+        response = self.login("tech1", "not-the-password")
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.json()["code"], "INVALID_CREDENTIALS")
+
+    def test_sixth_login_attempt_in_a_minute_is_rate_limited(self):
+        statuses = [self.login("tech1", "wrong-password-x").status_code for _ in range(6)]
+        self.assertEqual(statuses, [401] * 5 + [429])
+
+
+    def test_request_without_a_token_is_refused(self):
+        self.assertEqual(self.client.get("/api/auth/me/").status_code, 401)
+
+    def test_expired_token_is_refused(self):
+        self.use_token_of(self.technician)
+        AuthToken.objects.update(expires_at=timezone.now() - timedelta(seconds=1))
+        response = self.client.get("/api/auth/me/")
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.json()["code"], "SESSION_EXPIRED")
+
+    def test_token_stops_working_after_logout(self):
+        self.use_token_of(self.technician)
+        self.assertEqual(self.client.post("/api/auth/logout/").status_code, 204)
+        self.assertEqual(self.client.get("/api/auth/me/").status_code, 401)
+
+
+    def test_blocking_a_user_stops_their_token_immediately(self):
+        self.use_token_of(self.technician)
+        User.objects.filter(pk=self.technician.pk).update(status=AccountStatus.BLOCKED)
+
+        response = self.client.get("/api/auth/me/")
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.json()["code"], "ACCOUNT_BLOCKED")
+
+    def test_blocked_user_cannot_log_in(self):
+        User.objects.filter(pk=self.technician.pk).update(status=AccountStatus.BLOCKED)
+        self.assertEqual(self.login("tech1").json()["code"], "ACCOUNT_BLOCKED")
+
+    def test_role_change_applies_to_an_existing_token(self):
+        self.use_token_of(self.technician)
+        User.objects.filter(pk=self.technician.pk).update(role=Role.AUDITOR)
+        self.assertEqual(self.client.get("/api/auth/me/").json()["role"], "AUDITOR")
+
+
+    def test_each_role_gets_the_expected_status_on_each_route(self):
+        # Login with an empty body is a 400, i.e. it got past authentication
+        expected = {
+            ("post", "/api/auth/login/"): {None: 400, "admin": 400, "auditor": 400, "technician": 400},
+            ("get", "/api/auth/me/"): {None: 401, "admin": 200, "auditor": 200, "technician": 200},
+            ("post", "/api/auth/logout/"): {None: 401, "admin": 204, "auditor": 204, "technician": 204},
+        }
+        users = {"admin": self.admin, "auditor": self.auditor, "technician": self.technician}
+        for (method, path), by_caller in expected.items():
+            for caller, status in by_caller.items():
+                with self.subTest(method=method, path=path, caller=caller or "anonymous"):
+                    cache.clear()
+                    self.use_token(None)
+                    if caller:
+                        self.use_token_of(users[caller])
+                    response = getattr(self.client, method)(path, {}, format="json")
+                    self.assertEqual(response.status_code, status, response.content)
+
+
+    SEED_ENV = {
+        "EVAL_ADMIN_USERNAME": "demo_admin",
+        "EVAL_ADMIN_PASSWORD": "admin-pass-123456",
+        "EVAL_AUDITOR_USERNAME": "demo_auditor",
+        "EVAL_AUDITOR_PASSWORD": "auditor-pass-123456",
+        "EVAL_TECHNICIAN_USERNAME": "demo_technician",
+        "EVAL_TECHNICIAN_PASSWORD": "technician-pass-123456",
+    }
+
+    def seed(self, **overrides) -> str:
+        out = StringIO()
+        with mock.patch.dict(os.environ, {**self.SEED_ENV, **overrides}):
+            call_command("seed_demo", stdout=out)
+        return out.getvalue()
+
+    def test_seed_creates_the_three_demo_accounts_that_can_log_in(self):
+        output = self.seed()
+        demo_roles = dict(User.objects.filter(username__startswith="demo_").values_list("username", "role"))
+        self.assertEqual(demo_roles, {"demo_admin": "ADMIN", "demo_auditor": "AUDITOR", "demo_technician": "TECHNICIAN"})
+        self.assertEqual(self.login("demo_auditor", "auditor-pass-123456").status_code, 200)
+        self.assertNotIn("pass-123456", output)
+
+    def test_seed_rerun_restores_demo_accounts_without_duplicates_or_touching_others(self):
+        self.seed()
+        User.objects.filter(username="demo_technician").update(status=AccountStatus.BLOCKED, role=Role.AUDITOR)
+
+        self.seed(EVAL_TECHNICIAN_PASSWORD="a-new-password-7890")
+
+        self.assertEqual(User.objects.count(), 6)
+        demo = User.objects.get(username="demo_technician")
+        self.assertEqual((demo.status, demo.role), ("ACTIVE", "TECHNICIAN"))
+        self.assertEqual(self.login("demo_technician", "a-new-password-7890").status_code, 200)
+        self.assertEqual(self.login("tech1").status_code, 200)
