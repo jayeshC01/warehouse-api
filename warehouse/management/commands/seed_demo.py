@@ -75,6 +75,8 @@ class Command(BaseCommand):
             password = os.environ[password_var]
             user = User.objects.filter(username__iexact=username).first()
             created = user is None
+            if user:
+                user.version += 1  # Screens showing the old account state are now out of date
             user = user or User(username=username)
             user.password_hash = password_encoder.encode(password)
             user.role = role

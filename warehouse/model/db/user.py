@@ -15,6 +15,8 @@ class User(models.Model):
     password_hash = models.CharField(max_length=255)
     role = models.CharField(max_length=20, choices=Role.choices)
     status = models.CharField(max_length=20, choices=AccountStatus.choices)
+    # Optimistic lock: incremented on every change, compared with the version the client saw
+    version = models.BigIntegerField(default=0)
 
     class Meta:
         managed = False

@@ -33,8 +33,9 @@ auditor dashboard with 7-day occupancy history.
   pallet list. → [Auditor dashboard](#auditor-dashboard-auditor-and-admin)
 
 **Reliability and operations**
-- **Atomic, race-safe writes**: every change runs in a transaction; database constraints and row locks
-  keep simultaneous requests correct. → [Data integrity and concurrency](#data-integrity-and-concurrency)
+- **Atomic, race-safe writes**: every change runs in a transaction; database constraints, pessimistic row
+  locks and optimistic version checks keep simultaneous requests correct and stop two admins overwriting
+  each other's changes. → [Data integrity and concurrency](#data-integrity-and-concurrency)
 - **Idempotency keys**: a retried or double-clicked create user, load or unload with the same
   `Idempotency-Key` runs once and gets the original response back. → [Idempotency](#idempotency)
 - **One error format** for every failure: `{code, message, requestId}`, from a global error handler;
@@ -48,7 +49,7 @@ auditor dashboard with 7-day occupancy history.
 - **Health check** that verifies the database (`/health/`).
 - **Versioned SQL migrations** (Flyway style) and a **re-runnable seed** with demo accounts and sample
   history. → [Database](#database)
-- **Tests and CI**: 48 tests, run by GitHub Actions on SQLite and PostgreSQL. → [Tests](#tests)
+- **Tests and CI**: 51 tests, run by GitHub Actions on SQLite and PostgreSQL. → [Tests](#tests)
 
 ## First-time local setup
 
@@ -137,6 +138,24 @@ Restarting repeats migrate and seed safely.
 
 `evaluation.json` tells the evaluator to run `seed_demo` and to use `/health/` as the ready check.
 
+### Local vs hosted operation
+
+Hosted deployment differs from local/evaluation runs in four areas:
+
+- **WSGI server (`--workers 1`)**: Install `requirements-prod.txt`, migrate and seed, then start with one worker:
+  `gunicorn config.wsgi --workers 1 --bind 0.0.0.0:$PORT`. Login lockout counters
+  (`warehouse/security/login_attempt_guard.py`) are stored in Django's default per-process `LocMemCache`, and
+  `config/wsgi.py` starts the `warehouse/config/scheduler.py` background thread per process; multiple workers
+  would split the 3-strike lockout counts and run duplicate cleanup threads.
+- **Restarts and free-tier sleep**: Process restarts or sleeping on free hosting clear the in-memory login
+  lockout counters and reset the daily cleanup thread's 24-hour interval (it runs once on start-up, then
+  every 24 hours).
+- **Database**: Local/evaluation uses SQLite (`SQLITE_PATH` or `db.sqlite3`) with `BEGIN IMMEDIATE` write
+  transactions; hosted uses PostgreSQL (`DATABASE_URL`) with `SELECT ... FOR UPDATE` row locks.
+- **Production HTTP & proxy hardening (`DJANGO_ENV=production`)**: Requires `DJANGO_SECRET_KEY`, restricts CORS
+  to `CORS_ALLOWED_ORIGINS`, enables HTTPS redirect (exempting `/` and `/health/`) and HSTS (1 hour), and
+  sets `NUM_PROXIES = 1` so client IPs are read from one trusted reverse proxy.
+
 ## Authentication
 
 - `POST /api/auth/login/` with `{"username", "password"}` returns `{"token", "expiresAt", "user"}`.
@@ -172,10 +191,14 @@ Enforced by `HasRole` (`warehouse/security/role_permission.py`) from each endpoi
 |---|---|---|---|
 | GET | `/api/users/?page=0&size=20` | | Page of users: `{content, page, size, totalElements, totalPages, first, last}` |
 | POST | `/api/users/` | `{username, password, role}` | 201, the new user |
-| PATCH | `/api/users/{id}/role/` | `{role}` | The updated user |
-| PUT | `/api/users/{id}/password/` | `{password}` | 204 |
-| POST | `/api/users/{id}/block/` | | The blocked user |
-| POST | `/api/users/{id}/unblock/` | | The re-enabled user |
+| PATCH | `/api/users/{id}/role/` | `{role, version}` | The updated user |
+| PUT | `/api/users/{id}/password/` | `{password, version}` | 204 |
+| POST | `/api/users/{id}/block/` | `{version}` | The blocked user |
+| POST | `/api/users/{id}/unblock/` | `{version}` | The re-enabled user |
+
+Every user in a response carries a `version`. Each change sends the version the admin saw; if another
+admin (or another tab) changed the user in the meantime, the change is refused with `409 USER_CHANGED`
+instead of silently overwriting theirs. See [Data integrity and concurrency](#data-integrity-and-concurrency).
 
 - Roles that can be assigned: `AUDITOR`, `TECHNICIAN`. Admin accounts come from `seed_demo` and cannot be
   changed through the API, so an admin cannot lock themselves out.
@@ -219,8 +242,14 @@ stay correct when requests arrive together:
   location and unique pallet numbers/barcodes in stock; a `LOWER(username)` unique index makes usernames
   unique ignoring case; check constraints reject bad values. Two simultaneous loads into one cell: one
   succeeds, the other gets `409 LOCATION_OCCUPIED`.
-- **Row locks**: unload locks the pallet row, so two simultaneous unloads can't both succeed. User changes
-  and login lock the user row, so a password reset can't be beaten by a login already in progress.
+- **Pessimistic locking (row locks)**: unload locks the pallet row, so two simultaneous unloads can't both
+  succeed. User changes and login lock the user row (`SELECT ... FOR UPDATE`), so changes to one user run
+  one at a time and a password reset can't be beaten by a login already in progress.
+- **Optimistic locking (version)**: `users.version` goes up by one on every change. Role change, password
+  reset, block and unblock must send the version the admin saw. Two admins changing the same user from the
+  same screen state: the first succeeds, the second gets `409 USER_CHANGED` ("changed by someone else,
+  refresh"), so no one's change is silently overwritten. The same applies when both try the same
+  operation: it is applied once. The row lock makes the version check and the write atomic.
 - **Stale screens**: unload carries the id of the pallet the user saw; if it has changed, `409 PALLET_CHANGED`.
 - Verified with simultaneous requests on SQLite and PostgreSQL.
 
@@ -247,8 +276,9 @@ Either way the operation never runs twice; the key makes the retry report succes
 - Only successful responses are remembered: if the operation fails, the key is rolled back with it, so a
   later retry with the same key runs again.
 - Keys are kept for 24 hours and then deleted by the daily job.
-- Changing a role, blocking, unblocking and resetting a password are naturally idempotent (repeating them
-  gives the same result), so they don't need a key.
+- Changing a role, blocking, unblocking and resetting a password are protected by `version` instead: the
+  first request advances `users.version` and any duplicate retry with the same `version` is refused with
+  `409 USER_CHANGED`, so the update is applied only once without needing an `Idempotency-Key`.
 
 ## Auditor dashboard (auditor and admin)
 
@@ -340,6 +370,7 @@ them in order and records them. The SQL runs unchanged on SQLite and PostgreSQL.
 | `V1.4__create_pallets_table.sql` | `pallets`: details, location, status, loaded/unloaded at and by |
 | `V1.5__create_shuttles_table.sql` | `shuttles`: id, status, battery (one row inserted here) |
 | `V1.6__create_idempotency_keys_table.sql` | `idempotency_keys`: user, key, request hash, stored response |
+| `V2__add_version_to_users.sql` | adds `users.version` for optimistic locking (a change, so a new version) |
 
 Demo accounts and sample pallets are not in the SQL: passwords come from the `EVAL_*` variables and the
 sample dates are relative to the setup day, so `seed_demo` creates them.
@@ -361,7 +392,7 @@ warehouse-api/
 │   └── wsgi.py                   server entry point; starts the scheduler
 └── warehouse/                    the application
     ├── db/
-    │   ├── migration/            versioned SQL (V1.1 … V1.6)
+    │   ├── migration/            versioned SQL (V1.1 … V1.6, V2)
     │   └── flyway.py             runs a SQL file from a Django migration
     ├── migrations/               one thin migration per SQL file
     ├── models.py                 registers the models with Django
@@ -398,6 +429,7 @@ response class → JSON. Any exception on the way ends in the global error handl
 python manage.py test
 ```
 
-48 tests covering login and lockout, roles on every route, user administration, load/unload rules,
-stale-map unloads, idempotent retries, the dashboard history, seeding and the HTTP filters. GitHub Actions
+51 tests covering login and lockout, roles on every route, user administration, version checks on every
+user change, load/unload rules, stale-map unloads, idempotent retries, the dashboard history, seeding and
+the HTTP filters. GitHub Actions
 (`.github/workflows/tests.yml`) runs them on SQLite and PostgreSQL on every push.

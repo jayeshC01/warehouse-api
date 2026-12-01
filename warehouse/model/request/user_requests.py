@@ -22,9 +22,14 @@ class CreateUserRequest(serializers.Serializer):
     role = serializers.ChoiceField(choices=ASSIGNABLE_ROLES)
 
 
-class ChangeRoleRequest(serializers.Serializer):
+class UserUpdateRequest(serializers.Serializer):
+    # The version of the user the admin saw; a newer version means someone else changed the user
+    version = serializers.IntegerField(min_value=0)
+
+
+class ChangeRoleRequest(UserUpdateRequest):
     role = serializers.ChoiceField(choices=ASSIGNABLE_ROLES)
 
 
-class ResetPasswordRequest(serializers.Serializer):
+class ResetPasswordRequest(UserUpdateRequest):
     password = serializers.CharField(trim_whitespace=False, validators=[validate_password])

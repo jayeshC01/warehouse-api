@@ -10,10 +10,11 @@ class UserResponse:
     username: str
     role: str
     status: str
+    version: int
 
     @classmethod
     def from_user(cls, user: User) -> "UserResponse":
-        return cls(id=user.id, username=user.username, role=user.role, status=user.status)
+        return cls(id=user.id, username=user.username, role=user.role, status=user.status, version=user.version)
 
 
 @dataclass

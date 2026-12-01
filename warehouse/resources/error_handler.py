@@ -19,6 +19,7 @@ from warehouse.model.exception.auth_exceptions import (
 from warehouse.model.exception.request_exceptions import IdempotencyKeyReusedException, PayloadTooLargeException
 from warehouse.model.exception.user_exceptions import (
     AdminAccountProtectedException,
+    UserChangedException,
     UsernameTakenException,
     UserNotFoundException,
 )
@@ -46,6 +47,7 @@ class ErrorHandler:
             UserNotFoundException: self.handle_user_not_found,
             UsernameTakenException: self.handle_username_taken,
             AdminAccountProtectedException: self.handle_admin_account_protected,
+            UserChangedException: self.handle_user_changed,
             LocationNotFoundException: self.handle_location_not_found,
             NotAStorageLocationException: self.handle_not_a_storage_location,
             LocationOccupiedException: self.handle_location_occupied,
@@ -102,6 +104,9 @@ class ErrorHandler:
 
     def handle_admin_account_protected(self, exc):
         return self._error(403, "ADMIN_ACCOUNT_PROTECTED", "Admin accounts cannot be changed.")
+
+    def handle_user_changed(self, exc):
+        return self._error(409, "USER_CHANGED", "This user was changed by someone else. Refresh and try again.")
 
     def handle_location_not_found(self, exc):
         return self._error(404, "LOCATION_NOT_FOUND", "Location not found. Use A1 to E5.")

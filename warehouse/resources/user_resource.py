@@ -7,7 +7,12 @@ from rest_framework.views import APIView
 from warehouse.config import audit_log
 from warehouse.model.constants.user_constants import Role
 from warehouse.model.request.page_request import PageRequest
-from warehouse.model.request.user_requests import ChangeRoleRequest, CreateUserRequest, ResetPasswordRequest
+from warehouse.model.request.user_requests import (
+    ChangeRoleRequest,
+    CreateUserRequest,
+    ResetPasswordRequest,
+    UserUpdateRequest,
+)
 from warehouse.security.role_permission import HasRole
 from warehouse.services import idempotency_service, user_service
 
@@ -38,7 +43,7 @@ class UserRoleResource(AdminResource):
     def patch(self, request, user_id):
         body = ChangeRoleRequest(data=request.data)
         body.is_valid(raise_exception=True)
-        user = user_service.change_role(user_id, body.validated_data["role"])
+        user = user_service.change_role(user_id, **body.validated_data)
         audit_log.record("%s changed the role of %r to %s", request.user.username, user.username, user.role)
         return Response(asdict(user))
 
@@ -47,20 +52,24 @@ class UserPasswordResource(AdminResource):
     def put(self, request, user_id):
         body = ResetPasswordRequest(data=request.data)
         body.is_valid(raise_exception=True)
-        user = user_service.reset_password(user_id, body.validated_data["password"])
+        user = user_service.reset_password(user_id, **body.validated_data)
         audit_log.record("%s reset the password of %r", request.user.username, user.username)
         return Response(status=204)
 
 
 class UserBlockResource(AdminResource):
     def post(self, request, user_id):
-        user = user_service.block(user_id)
+        body = UserUpdateRequest(data=request.data)
+        body.is_valid(raise_exception=True)
+        user = user_service.block(user_id, **body.validated_data)
         audit_log.record("%s blocked %r", request.user.username, user.username)
         return Response(asdict(user))
 
 
 class UserUnblockResource(AdminResource):
     def post(self, request, user_id):
-        user = user_service.unblock(user_id)
+        body = UserUpdateRequest(data=request.data)
+        body.is_valid(raise_exception=True)
+        user = user_service.unblock(user_id, **body.validated_data)
         audit_log.record("%s unblocked %r", request.user.username, user.username)
         return Response(asdict(user))

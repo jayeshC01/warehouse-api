@@ -8,3 +8,7 @@ class UsernameTakenException(Exception):
 
 class AdminAccountProtectedException(Exception):
     pass
+
+
+class UserChangedException(Exception):
+    pass
