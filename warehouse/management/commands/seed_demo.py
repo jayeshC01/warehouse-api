@@ -32,13 +32,18 @@ class Command(BaseCommand):
         if len(set(usernames)) != len(usernames):
             raise CommandError("The three EVAL_*_USERNAME values must be different.")
 
+        for _, _, password_var in DEMO_ACCOUNTS:
+            violations = password_encoder.policy_violations(os.environ[password_var])
+            if violations:
+                raise CommandError(f"{password_var}: {' '.join(violations)}")
+
         for (role, _, password_var), username in zip(DEMO_ACCOUNTS, usernames):
             password = os.environ[password_var]
-            if not 12 <= len(password) <= 128 or any(ch.isspace() for ch in password):
-                raise CommandError(f"{password_var} must be 12-128 characters with no whitespace.")
-
-            _, created = User.objects.update_or_create(
-                username=username,
-                defaults={"password_hash": password_encoder.encode(password), "role": role, "status": AccountStatus.ACTIVE},
-            )
+            user = User.objects.filter(username__iexact=username).first()
+            created = user is None
+            user = user or User(username=username)
+            user.password_hash = password_encoder.encode(password)
+            user.role = role
+            user.status = AccountStatus.ACTIVE
+            user.save()
             self.stdout.write(f"{'Created' if created else 'Updated'} {role} account '{username}'.")

@@ -30,7 +30,7 @@ INSTALLED_APPS = [
 ]
 
 MIDDLEWARE = [
-    "warehouse.common.request_logging_filter.RequestLoggingFilter",
+    "warehouse.config.request_logging_filter.RequestLoggingFilter",
     "django.middleware.security.SecurityMiddleware",
     "corsheaders.middleware.CorsMiddleware",
     "django.middleware.common.CommonMiddleware",
@@ -64,7 +64,8 @@ REST_FRAMEWORK = {
     "DEFAULT_PERMISSION_CLASSES": ["rest_framework.permissions.IsAuthenticated"],
     "DEFAULT_RENDERER_CLASSES": ["rest_framework.renderers.JSONRenderer"],
     "DEFAULT_PARSER_CLASSES": ["rest_framework.parsers.JSONParser"],
-    "DEFAULT_THROTTLE_RATES": {"login": os.environ.get("LOGIN_THROTTLE_RATE", "5/min")},
+    # Proxies in front of the app; without this the client IP would be read from a client-sent X-Forwarded-For
+    "NUM_PROXIES": 1 if IS_PRODUCTION else 0,
     "EXCEPTION_HANDLER": "warehouse.resources.error_handler.handle_api_exception",
 }
 
@@ -89,7 +90,7 @@ if IS_PRODUCTION:
 LOGGING = {
     "version": 1,
     "disable_existing_loggers": False,
-    "filters": {"request_id": {"()": "warehouse.common.request_logging_filter.RequestIdLogFilter"}},
+    "filters": {"request_id": {"()": "warehouse.config.request_logging_filter.RequestIdLogFilter"}},
     "formatters": {
         "plain": {"format": "%(asctime)s %(levelname)-5s [%(request_id)s] %(name)s - %(message)s"},
     },

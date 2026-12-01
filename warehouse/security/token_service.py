@@ -19,7 +19,6 @@ def _hash(raw_token: str) -> str:
 
 def issue(user: User) -> tuple[str, AuthToken]:
     now = timezone.now()
-    AuthToken.objects.filter(user=user, expires_at__lte=now).delete()
     raw_token = secrets.token_urlsafe(32)
     token = AuthToken.objects.create(
         token_hash=_hash(raw_token), user=user, expires_at=now + settings.AUTH_TOKEN_LIFETIME
@@ -37,3 +36,12 @@ def resolve(raw_token: str) -> AuthToken | None:
 
 def revoke(token: AuthToken) -> None:
     token.delete()
+
+
+def revoke_all(user: User) -> None:
+    AuthToken.objects.filter(user=user).delete()
+
+
+def purge_expired() -> int:
+    deleted, _ = AuthToken.objects.filter(expires_at__lte=timezone.now()).delete()
+    return deleted

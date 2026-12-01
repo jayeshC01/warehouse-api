@@ -1,6 +1,6 @@
 from dataclasses import dataclass, field
 
-from warehouse.common.request_logging_filter import current_request_id
+from warehouse.config.request_logging_filter import current_request_id
 
 
 @dataclass

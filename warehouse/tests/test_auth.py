@@ -1,4 +1,5 @@
 import os
+import time
 from datetime import timedelta
 from io import StringIO
 from unittest import mock
@@ -11,7 +12,7 @@ from rest_framework.test import APITestCase
 from warehouse.model.constants.user_constants import AccountStatus, Role
 from warehouse.model.db.auth_token import AuthToken
 from warehouse.model.db.user import User
-from warehouse.security import password_encoder
+from warehouse.security import login_attempt_guard, password_encoder
 
 PASSWORD = "correct-horse-battery-1"
 
@@ -22,7 +23,7 @@ def create_user(username: str, role: str) -> User:
     )
 
 
-class AuthTest(APITestCase):
+class AuthTestCase(APITestCase):
     @classmethod
     def setUpTestData(cls):
         cls.admin = create_user("admin1", Role.ADMIN)
@@ -35,15 +36,20 @@ class AuthTest(APITestCase):
     def login(self, username, password=PASSWORD):
         return self.client.post("/api/auth/login/", {"username": username, "password": password}, format="json")
 
-    def use_token_of(self, user):
+    def token_of(self, user) -> str:
+        cache.clear()  # Logins made only to get a token shouldn't count towards the rate limit
         response = self.login(user.username)
         self.assertEqual(response.status_code, 200, response.content)
-        self.use_token(response.json()["token"])
+        return response.json()["token"]
+
+    def use_token_of(self, user):
+        self.use_token(self.token_of(user))
 
     def use_token(self, token: str | None):
         self.client.credentials(**({"HTTP_AUTHORIZATION": f"Token {token}"} if token else {}))
 
 
+class AuthTest(AuthTestCase):
     def test_correct_login_gives_a_working_token(self):
         response = self.login("tech1")
         self.assertEqual(response.status_code, 200)
@@ -57,10 +63,38 @@ class AuthTest(APITestCase):
         self.assertEqual(response.status_code, 401)
         self.assertEqual(response.json()["code"], "INVALID_CREDENTIALS")
 
-    def test_sixth_login_attempt_in_a_minute_is_rate_limited(self):
-        statuses = [self.login("tech1", "wrong-password-x").status_code for _ in range(6)]
-        self.assertEqual(statuses, [401] * 5 + [429])
+    def test_username_is_case_insensitive(self):
+        self.assertEqual(self.login("TECH1").json()["user"]["username"], "tech1")
 
+    def test_three_failed_logins_lock_that_username_for_a_minute(self):
+        statuses = [self.login("tech1", "wrong-password-x").status_code for _ in range(3)]
+        self.assertEqual(statuses, [401, 401, 401])
+
+        locked = self.login("tech1")
+        self.assertEqual((locked.status_code, locked.json()["code"]), (429, "LOGIN_LOCKED"))
+        self.assertEqual(locked["Retry-After"], "60")
+        self.assertEqual(self.login("auditor1").status_code, 200)
+
+        real_time = time.time()
+        with mock.patch.object(login_attempt_guard, "time") as fake_time:
+            fake_time.time.return_value = real_time + 61
+            self.assertEqual(self.login("tech1").status_code, 200)
+
+    def test_successful_login_resets_the_failed_count(self):
+        for _ in range(2):
+            self.login("tech1", "wrong-password-x")
+        self.assertEqual(self.login("tech1").status_code, 200)
+        for _ in range(2):
+            self.login("TECH1", "wrong-password-x")
+        self.assertEqual(self.login("tech1").status_code, 200)
+
+    def test_lockout_cannot_be_bypassed_with_a_forged_client_ip(self):
+        for i in range(3):
+            self.client.post("/api/auth/login/", {"username": "tech1", "password": "wrong-password-x"},
+                             format="json", HTTP_X_FORWARDED_FOR=f"10.0.0.{i}")
+        response = self.client.post("/api/auth/login/", {"username": "tech1", "password": PASSWORD},
+                                    format="json", HTTP_X_FORWARDED_FOR="10.0.0.99")
+        self.assertEqual(response.status_code, 429)
 
     def test_request_without_a_token_is_refused(self):
         self.assertEqual(self.client.get("/api/auth/me/").status_code, 401)
@@ -148,3 +182,16 @@ class AuthTest(APITestCase):
         self.assertEqual((demo.status, demo.role), ("ACTIVE", "TECHNICIAN"))
         self.assertEqual(self.login("demo_technician", "a-new-password-7890").status_code, 200)
         self.assertEqual(self.login("tech1").status_code, 200)
+
+    def test_purge_deletes_only_expired_tokens(self):
+        self.token_of(self.technician)
+        expired = self.token_of(self.auditor)
+        AuthToken.objects.filter(user=self.auditor).update(expires_at=timezone.now() - timedelta(seconds=1))
+
+        output = StringIO()
+        call_command("purge_expired_tokens", stdout=output)
+
+        self.assertIn("Deleted 1 expired tokens.", output.getvalue())
+        self.assertEqual(list(AuthToken.objects.values_list("user__username", flat=True)), ["tech1"])
+        self.use_token(expired)
+        self.assertEqual(self.client.get("/api/auth/me/").status_code, 401)

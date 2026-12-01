@@ -1,0 +1,30 @@
+from rest_framework import serializers
+
+from warehouse.model.constants.user_constants import Role
+from warehouse.security import password_encoder
+
+ASSIGNABLE_ROLES = [Role.AUDITOR, Role.TECHNICIAN]
+
+
+def validate_password(value: str) -> str:
+    violations = password_encoder.policy_violations(value)
+    if violations:
+        raise serializers.ValidationError(" ".join(violations))
+    return value
+
+
+class CreateUserRequest(serializers.Serializer):
+    username = serializers.RegexField(
+        r"^[A-Za-z0-9._-]+$", min_length=3, max_length=150,
+        error_messages={"invalid": "Use letters, digits, '.', '_' or '-' only."},
+    )
+    password = serializers.CharField(trim_whitespace=False, validators=[validate_password])
+    role = serializers.ChoiceField(choices=ASSIGNABLE_ROLES)
+
+
+class ChangeRoleRequest(serializers.Serializer):
+    role = serializers.ChoiceField(choices=ASSIGNABLE_ROLES)
+
+
+class ResetPasswordRequest(serializers.Serializer):
+    password = serializers.CharField(trim_whitespace=False, validators=[validate_password])

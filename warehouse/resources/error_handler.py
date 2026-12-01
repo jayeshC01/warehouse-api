@@ -13,7 +13,13 @@ from rest_framework import exceptions
 from warehouse.model.exception.auth_exceptions import (
     AccountBlockedException,
     InvalidCredentialsException,
+    LoginLockedException,
     SessionExpiredException,
+)
+from warehouse.model.exception.user_exceptions import (
+    AdminAccountProtectedException,
+    UsernameTakenException,
+    UserNotFoundException,
 )
 from warehouse.model.response.error_response import ErrorResponse
 
@@ -26,11 +32,14 @@ class ErrorHandler:
             InvalidCredentialsException: self.handle_invalid_credentials,
             AccountBlockedException: self.handle_account_blocked,
             SessionExpiredException: self.handle_session_expired,
+            LoginLockedException: self.handle_login_locked,
+            UserNotFoundException: self.handle_user_not_found,
+            UsernameTakenException: self.handle_username_taken,
+            AdminAccountProtectedException: self.handle_admin_account_protected,
             exceptions.NotAuthenticated: self.handle_not_authenticated,
             exceptions.PermissionDenied: self.handle_access_denied,
             exceptions.ValidationError: self.handle_validation_failed,
             exceptions.ParseError: self.handle_malformed_body,
-            exceptions.Throttled: self.handle_throttled,
             exceptions.NotFound: self.handle_not_found,
             Http404: self.handle_not_found,
             IntegrityError: self.handle_data_integrity_violation,
@@ -54,11 +63,26 @@ class ErrorHandler:
     def handle_session_expired(self, exc):
         return self._error(401, "SESSION_EXPIRED", "Your session has expired. Please log in again.")
 
+    def handle_login_locked(self, exc: LoginLockedException):
+        return self._error(
+            429, "LOGIN_LOCKED", f"Too many failed login attempts. Try again in {exc.retry_after} seconds.",
+            headers={"Retry-After": str(exc.retry_after)},
+        )
+
     def handle_not_authenticated(self, exc):
         return self._error(401, "NOT_AUTHENTICATED", "Authentication required. Please log in.")
 
     def handle_access_denied(self, exc):
         return self._error(403, "ACCESS_DENIED", "You do not have permission to perform this action.")
+
+    def handle_user_not_found(self, exc):
+        return self._error(404, "USER_NOT_FOUND", "User not found.")
+
+    def handle_username_taken(self, exc):
+        return self._error(409, "USERNAME_TAKEN", "That username is already taken.")
+
+    def handle_admin_account_protected(self, exc):
+        return self._error(403, "ADMIN_ACCOUNT_PROTECTED", "Admin accounts cannot be changed.")
 
     def handle_validation_failed(self, exc: exceptions.ValidationError):
         detail = exc.detail if isinstance(exc.detail, dict) else {"request": exc.detail}
@@ -67,13 +91,6 @@ class ErrorHandler:
 
     def handle_malformed_body(self, exc):
         return self._error(400, "MALFORMED_BODY", "Malformed request body. Please check the request and try again.")
-
-    def handle_throttled(self, exc: exceptions.Throttled):
-        wait = int(exc.wait or 60)
-        return self._error(
-            429, "THROTTLED", f"Too many attempts. Please try again in {wait} seconds.",
-            headers={"Retry-After": str(wait)},
-        )
 
     def handle_not_found(self, exc):
         return self._error(404, "NOT_FOUND", "The requested resource does not exist.")

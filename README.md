@@ -31,7 +31,30 @@ Set `SQLITE_PATH` to choose the SQLite file (default `./db.sqlite3`). See `.env.
 - The token filter (`warehouse/security/token_authentication_filter.py`) resolves the token and puts the
   user in `request.user`. Role and status are read from the database on every request, so a role change or a block
   applies immediately, even to tokens issued earlier.
-- Login is limited to 5 attempts per minute per client IP (`LOGIN_THROTTLE_RATE`).
+- Usernames are case-insensitive: `Ravi` and `ravi` are the same account.
+- After 3 failed attempts for a username from one IP, login for that username from that IP is locked
+  for 60 seconds (`429 LOGIN_LOCKED`). A successful login resets the count. Failed and blocked logins are
+  logged with the username and client IP.
+- Expired tokens are deleted by a daily job inside the server (`python manage.py purge_expired_tokens`
+  does the same on demand).
+
+## User administration (admin only)
+
+| Method | Path | Body | Result |
+|---|---|---|---|
+| GET | `/api/users/?page=0&size=20` | | Page of users: `{content, page, size, totalElements, totalPages, first, last}` |
+| POST | `/api/users/` | `{username, password, role}` | 201, the new user |
+| PATCH | `/api/users/{id}/role/` | `{role}` | The updated user |
+| PUT | `/api/users/{id}/password/` | `{password}` | 204 |
+| POST | `/api/users/{id}/block/` | | The blocked user |
+| POST | `/api/users/{id}/unblock/` | | The re-enabled user |
+
+- Roles that can be assigned: `AUDITOR`, `TECHNICIAN`. Admin accounts come from `seed_demo` and cannot be
+  changed through the API, so an admin cannot lock themselves out.
+- Blocking or resetting a password logs the user out of every session.
+- Access is removed by blocking rather than deleting, so the user's name stays on the records they created.
+- Usernames: 3-150 characters, letters, digits, `.`, `_`, `-`, unique ignoring case. Passwords: 12-128
+  characters, no spaces.
 
 ## Errors
 
@@ -78,11 +101,11 @@ creates them.
 | `warehouse/model/request/` | Request classes (validate the body) |
 | `warehouse/model/response/` | Response classes, including `ErrorResponse` |
 | `warehouse/model/exception/` | API exceptions |
-| `warehouse/security/` | Token filter, token service, password encoder |
+| `warehouse/security/` | Token filter, role permission, token service, password encoder, login lockout |
 | `warehouse/services/` | Business logic |
 | `warehouse/resources/` | Endpoints, global error handler, health check |
-| `warehouse/common/` | Request logging filter |
-| `warehouse/management/commands/` | `seed_demo` |
+| `warehouse/config/` | Request logging filter (request ID, access log), daily scheduler |
+| `warehouse/management/commands/` | `seed_demo`, `purge_expired_tokens` |
 
 ## Tests
 
