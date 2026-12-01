@@ -1,19 +1,22 @@
 """
 Locks login for a username from a client IP for 60 seconds after 3 failed attempts. Keyed by
 username and IP so an attacker can't lock a user out from everywhere; a successful login resets the
-count. Counters live in Django's cache.
+count. Counts live in the login_attempts table, so every server process sees the same count and it
+survives restarts.
 """
 
 import time
+from datetime import datetime, timedelta, timezone
 
-from django.core.cache import cache
+from django.db import transaction
 from rest_framework.throttling import BaseThrottle
 
+from warehouse.model.db.login_attempt import LoginAttempt
 from warehouse.model.exception.auth_exceptions import LoginLockedException
 
 MAX_FAILED_ATTEMPTS = 3
-LOCKOUT_SECONDS = 60
-FAILURE_WINDOW_SECONDS = 15 * 60
+LOCKOUT = timedelta(seconds=60)
+FAILURE_WINDOW = timedelta(minutes=15)
 
 
 def client_ip(request) -> str:
@@ -21,28 +24,44 @@ def client_ip(request) -> str:
     return BaseThrottle().get_ident(request)
 
 
-def _keys(username: str, ip: str) -> tuple[str, str]:
-    subject = f"{username.lower()}|{ip}"
-    return f"login-failures:{subject}", f"login-locked-until:{subject}"
+def _key(username: str, ip: str) -> str:
+    return f"{username.lower()}|{ip}"
+
+
+def _now() -> datetime:
+    return datetime.fromtimestamp(time.time(), tz=timezone.utc)
 
 
 def ensure_not_locked(username: str, ip: str) -> None:
-    _, lock_key = _keys(username, ip)
-    locked_until = cache.get(lock_key)
-    if locked_until and locked_until > time.time():
-        raise LoginLockedException(retry_after=int(locked_until - time.time()) + 1)
+    attempt = LoginAttempt.objects.filter(attempt_key=_key(username, ip)).first()
+    now = _now()
+    if attempt and attempt.locked_until and attempt.locked_until > now:
+        raise LoginLockedException(retry_after=int((attempt.locked_until - now).total_seconds()) + 1)
 
 
+@transaction.atomic
 def record_failure(username: str, ip: str) -> bool:
     """Counts a failed attempt; returns True when this attempt triggered the lockout."""
-    failures_key, lock_key = _keys(username, ip)
-    cache.add(failures_key, 0, FAILURE_WINDOW_SECONDS)
-    if cache.incr(failures_key) < MAX_FAILED_ATTEMPTS:
-        return False
-    cache.set(lock_key, time.time() + LOCKOUT_SECONDS, LOCKOUT_SECONDS)
-    cache.delete(failures_key)
-    return True
+    key, now = _key(username, ip), _now()
+    LoginAttempt.objects.get_or_create(attempt_key=key, defaults={"failures": 0, "last_failure_at": now})
+    # Row lock so parallel wrong passwords are each counted
+    attempt = LoginAttempt.objects.select_for_update().get(attempt_key=key)
+    if attempt.last_failure_at < now - FAILURE_WINDOW:
+        attempt.failures = 0
+    attempt.failures += 1
+    attempt.last_failure_at = now
+    locked = attempt.failures >= MAX_FAILED_ATTEMPTS
+    if locked:
+        attempt.failures = 0
+        attempt.locked_until = now + LOCKOUT
+    attempt.save()
+    return locked
 
 
 def reset(username: str, ip: str) -> None:
-    cache.delete_many(_keys(username, ip))
+    LoginAttempt.objects.filter(attempt_key=_key(username, ip)).delete()
+
+
+def purge_old() -> int:
+    deleted, _ = LoginAttempt.objects.filter(last_failure_at__lt=_now() - FAILURE_WINDOW).delete()
+    return deleted

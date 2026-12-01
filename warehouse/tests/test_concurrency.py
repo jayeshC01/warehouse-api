@@ -1,6 +1,5 @@
 import threading
 
-from django.core.cache import cache
 from django.db import connection
 from django.test import TransactionTestCase
 from rest_framework.test import APIClient
@@ -8,6 +7,7 @@ from rest_framework.test import APIClient
 from warehouse.model.constants.user_constants import Role
 from warehouse.model.db.auth_token import AuthToken
 from warehouse.model.db.idempotency_key import IdempotencyKey
+from warehouse.model.db.login_attempt import LoginAttempt
 from warehouse.model.db.pallet import Pallet
 from warehouse.model.db.user import User
 from warehouse.tests.test_auth import PASSWORD, create_user
@@ -19,13 +19,13 @@ class ConcurrencyTest(TransactionTestCase):
     """Two requests started at the same moment, each on its own thread and database connection."""
 
     def setUp(self):
-        cache.clear()
         self.admin = create_user("admin1", Role.ADMIN)
         self.technician = create_user("tech1", Role.TECHNICIAN)
 
     def tearDown(self):
         # The tables are unmanaged, so Django doesn't empty them between these tests
         IdempotencyKey.objects.all().delete()
+        LoginAttempt.objects.all().delete()
         Pallet.objects.all().delete()
         AuthToken.objects.all().delete()
         User.objects.all().delete()
@@ -106,3 +106,10 @@ class ConcurrencyTest(TransactionTestCase):
         responses = self.at_once(unload(first), unload(second))
         self.assertEqual(sorted(r.status_code for r in responses), [200, 409])
         self.assertEqual(Pallet.objects.get(pk=pallet_id).status, "UNLOADED")
+
+    def test_parallel_wrong_passwords_are_all_counted_towards_the_lockout(self):
+        attempt = lambda: APIClient().post("/api/auth/login/", {"username": "tech1", "password": "wrong-password-x"},
+                                           format="json")
+        self.assertEqual([r.status_code for r in self.at_once(attempt, attempt, attempt)], [401, 401, 401])
+        response = APIClient().post("/api/auth/login/", {"username": "tech1", "password": PASSWORD}, format="json")
+        self.assertEqual((response.status_code, response.json()["code"]), (429, "LOGIN_LOCKED"))

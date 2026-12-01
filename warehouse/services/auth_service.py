@@ -14,21 +14,29 @@ from warehouse.security import login_attempt_guard, password_encoder, token_serv
 logger = logging.getLogger(__name__)
 
 
-@transaction.atomic
 def login(username: str, password: str, ip: str) -> LoginResponse:
     login_attempt_guard.ensure_not_locked(username, ip)
+    try:
+        login = _authenticate(username, password)
+    except InvalidCredentialsException:
+        # Counted after the login transaction has rolled back, so the count isn't rolled back with it
+        locked = login_attempt_guard.record_failure(username, ip)
+        logger.warning("Failed login for username=%r from ip=%s%s", username, ip, " (now locked)" if locked else "")
+        raise
+    login_attempt_guard.reset(username, ip)
+    return login
 
+
+@transaction.atomic
+def _authenticate(username: str, password: str) -> LoginResponse:
     # Row lock: a password reset or block on this user waits until the login has finished
     user = User.objects.select_for_update().filter(username__iexact=username).first()
     if not password_encoder.matches(password, user.password_hash if user else None):
-        locked = login_attempt_guard.record_failure(username, ip)
-        logger.warning("Failed login for username=%r from ip=%s%s", username, ip, " (now locked)" if locked else "")
         raise InvalidCredentialsException()
     if not user.is_active:
-        logger.warning("Blocked user %r tried to log in from ip=%s", user.username, ip)
+        logger.warning("Blocked user %r tried to log in", user.username)
         raise AccountBlockedException()
 
-    login_attempt_guard.reset(username, ip)
     raw_token, token = token_service.issue(user)
     return LoginResponse(token=raw_token, expiresAt=token.expires_at, user=UserResponse.from_user(user))
 

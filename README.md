@@ -45,11 +45,12 @@ auditor dashboard with 7-day occupancy history.
 - **Access log**: one line per request with method, path, status and duration. → [Logging](#logging)
 - **Audit log** of who did what: logins, user administration and stock operations. → [Logging](#logging)
 - **Security event log**: failed logins, lockouts, blocked users trying to log in. → [Logging](#logging)
-- **Daily scheduler** deleting expired tokens and idempotency keys older than 24 hours. → [Authentication](#authentication)
+- **Daily cleanup** of expired tokens, idempotency keys older than 24 hours and old failed-login records,
+  in the server or from cron (`python manage.py daily_cleanup`). → [Authentication](#authentication)
 - **Health check** that verifies the database (`/health/`).
 - **Versioned SQL migrations** (Flyway style) and a **re-runnable seed** with demo accounts and sample
   history. → [Database](#database)
-- **Tests and CI**: 60 tests, including threaded concurrency tests, run by GitHub Actions on SQLite and PostgreSQL. → [Tests](#tests)
+- **Tests and CI**: 61 tests, including threaded concurrency tests, run by GitHub Actions on SQLite and PostgreSQL. → [Tests](#tests)
 
 ## First-time local setup
 
@@ -121,8 +122,8 @@ cp .env.example .env     # set the passwords as in step 2
 docker compose up --build
 ```
 
-This migrates, seeds and serves the API on http://localhost:8000, with the database in a Docker volume.
-Restarting repeats migrate and seed safely.
+This migrates, seeds and serves the API with gunicorn (2 workers) on http://localhost:8000, with the
+database in a Docker volume. Restarting repeats migrate and seed safely.
 
 ## Environment variables
 
@@ -137,24 +138,24 @@ Restarting repeats migrate and seed safely.
 | `DJANGO_ENV=production` | Hosted mode: requires `DJANGO_SECRET_KEY`, turns on HTTPS redirect and HSTS |
 | `DJANGO_SECRET_KEY` | Required in production |
 | `DATABASE_URL` | Hosted PostgreSQL, e.g. `postgres://user:pass@host:5432/db` (needs `requirements-prod.txt`) |
+| `WEB_CONCURRENCY` | gunicorn worker processes in the Docker image (default 2) |
+| `PORT` | Port the Docker image listens on (default 8000; set by most hosts) |
+| `IN_PROCESS_SCHEDULER=false` | Turn off the cleanup thread when the host's cron runs `python manage.py daily_cleanup` |
 
 `evaluation.json` tells the evaluator to run `seed_demo` and to use `/health/` as the ready check.
 
 ### Local vs hosted operation
 
-Hosted deployment differs from local/evaluation runs in four areas:
-
-- **WSGI server (`--workers 1`)**: Install `requirements-prod.txt`, migrate and seed, then start with one worker:
-  `gunicorn config.wsgi --workers 1 --bind 0.0.0.0:$PORT`. Login lockout counters
-  (`warehouse/security/login_attempt_guard.py`) are stored in Django's default per-process `LocMemCache`, and
-  `config/wsgi.py` starts the `warehouse/config/scheduler.py` background thread per process; multiple workers
-  would split the 3-strike lockout counts and run duplicate cleanup threads.
-- **Restarts and free-tier sleep**: Process restarts or sleeping on free hosting clear the in-memory login
-  lockout counters and reset the daily cleanup thread's 24-hour interval (it runs once on start-up, then
-  every 24 hours).
-- **Database**: Local/evaluation uses SQLite (`SQLITE_PATH` or `db.sqlite3`) with `BEGIN IMMEDIATE` write
+- **Production image**: the `Dockerfile` installs `requirements-prod.txt` (PostgreSQL driver, gunicorn),
+  runs as an unprivileged user and starts gunicorn on `$PORT` with `$WEB_CONCURRENCY` workers.
+- **Release step**: run `python manage.py migrate` (and `seed_demo` for the demo accounts) once per deploy,
+  before new instances start; the image doesn't migrate on start-up.
+- **Several workers or instances are safe**: login lockout counts are in the database (`login_attempts`),
+  so every process sees the same count and it survives restarts. The daily cleanup is idempotent; on a
+  host with cron, set `IN_PROCESS_SCHEDULER=false` and schedule `python manage.py daily_cleanup` daily.
+- **Database**: local/evaluation uses SQLite (`SQLITE_PATH` or `db.sqlite3`) with `BEGIN IMMEDIATE` write
   transactions; hosted uses PostgreSQL (`DATABASE_URL`) with `SELECT ... FOR UPDATE` row locks.
-- **Production HTTP & proxy hardening (`DJANGO_ENV=production`)**: Requires `DJANGO_SECRET_KEY`, restricts CORS
+- **Production HTTP & proxy hardening (`DJANGO_ENV=production`)**: requires `DJANGO_SECRET_KEY`, restricts CORS
   to `CORS_ALLOWED_ORIGINS`, enables HTTPS redirect (exempting `/` and `/health/`) and HSTS (1 hour), and
   sets `NUM_PROXIES = 1` so client IPs are read from one trusted reverse proxy.
 
@@ -169,9 +170,9 @@ Hosted deployment differs from local/evaluation runs in four areas:
 - Tokens are random and only their SHA-256 hash is stored; passwords are hashed with PBKDF2.
 - Usernames are case-insensitive: `Ravi` and `ravi` are the same account.
 - After 3 failed attempts for a username from one IP, login for that username from that IP is locked
-  for 60 seconds (`429 LOGIN_LOCKED`). A successful login resets the count.
-- Expired tokens are deleted by a daily job inside the server (`python manage.py purge_expired_tokens`
-  does the same on demand).
+  for 60 seconds (`429 LOGIN_LOCKED`). A successful login resets the count. Counts are kept in the
+  `login_attempts` table, recorded after the login transaction so a failed login can't roll them back.
+- Expired tokens are deleted by the daily cleanup (`python manage.py daily_cleanup` runs it on demand).
 
 ## Role access
 
@@ -338,7 +339,7 @@ Example of one technician session:
 | **Unexpected errors** (5xx) | `warehouse.resources.error_handler` | ERROR, with stack trace | `Unhandled exception` + traceback; the client only gets the generic message |
 | **Database problems** | `warehouse.resources.error_handler`, `warehouse.resources.health_resource` | ERROR | `Database error`, `Health check: database unreachable` |
 | **Idempotent replays** | `warehouse.services.idempotency_service` | INFO / WARNING | `Replayed the response for Idempotency-Key 'a1b2…'`, key reused for a different request |
-| **Scheduled jobs** | `warehouse.config.scheduler` | INFO / ERROR | `Purged 3 expired login tokens`, `Purged 12 idempotency keys older than 24 hours` |
+| **Scheduled jobs** | `warehouse.config.scheduler` | INFO / ERROR | `Purged 3 expired login tokens`, `Purged 12 idempotency keys older than 24 hours`, `Purged 4 old failed-login records` |
 
 Never logged: passwords, tokens, request bodies. Usernames are logged quoted (`%r`), so a username with a
 line break can't fake an extra log line.
@@ -375,6 +376,7 @@ them in order and records them. The SQL runs unchanged on SQLite and PostgreSQL.
 | `V1.5__create_shuttles_table.sql` | `shuttles`: id, status, battery (one row inserted here) |
 | `V1.6__create_idempotency_keys_table.sql` | `idempotency_keys`: user, key, request hash, stored response |
 | `V2__add_version_to_users.sql` | adds `users.version` for optimistic locking (a change, so a new version) |
+| `V3__create_login_attempts_table.sql` | `login_attempts`: failed-login count and lock time per username + IP |
 
 Demo accounts and sample pallets are not in the SQL: passwords come from the `EVAL_*` variables and the
 sample dates are relative to the setup day, so `seed_demo` creates them.
@@ -393,10 +395,10 @@ warehouse-api/
 ├── config/                       Django project
 │   ├── settings.py               database, security, CORS, logging
 │   ├── urls.py                   every route
-│   └── wsgi.py                   server entry point; starts the scheduler
+│   └── wsgi.py                   server entry point; starts the cleanup thread
 └── warehouse/                    the application
     ├── db/
-    │   ├── migration/            versioned SQL (V1.1 … V1.6, V2)
+    │   ├── migration/            versioned SQL (V1.1 … V1.6, V2, V3)
     │   └── flyway.py             runs a SQL file from a Django migration
     ├── migrations/               one thin migration per SQL file
     ├── models.py                 registers the models with Django
@@ -418,8 +420,8 @@ warehouse-api/
     │   ├── request_logging_filter.py        request ID and access log
     │   ├── http_filters.py                  body size limit, no-store header
     │   ├── audit_log.py                     audit lines written on commit
-    │   └── scheduler.py                     daily cleanup of expired tokens and old idempotency keys
-    ├── management/commands/      seed_demo, purge_expired_tokens
+    │   └── scheduler.py                     daily cleanup of tokens, idempotency keys, failed logins
+    ├── management/commands/      seed_demo, daily_cleanup
     └── tests/                    test_auth, test_users, test_warehouse, test_dashboard, test_concurrency
 ```
 
@@ -433,13 +435,13 @@ response class → JSON. Any exception on the way ends in the global error handl
 python manage.py test
 ```
 
-60 tests covering login and lockout, roles on every route, user administration, version checks on every
+61 tests covering login and lockout, roles on every route, user administration, version checks on every
 user change, load/unload rules, stale-map unloads, idempotent retries, the dashboard history, seeding and
 the HTTP filters.
 
-`test_concurrency` starts two requests at the same moment on separate threads and database connections
-(`TransactionTestCase` with a `threading.Barrier`): two admins changing one user, `ravi` / `RAVI` created
-together, two loads into one cell, a double-clicked load with one idempotency key, and two unloads of one
+`test_concurrency` starts requests at the same moment on separate threads and database connections
+(`TransactionTestCase` with a `threading.Barrier`): two admins changing one user, three wrong passwords
+counted together, `ravi` / `RAVI` created together, two loads into one cell, a double-clicked load with one idempotency key, and two unloads of one
 pallet. On SQLite the test database is a file (`test_db.sqlite3`, removed afterwards) so threads get real
 locking. GitHub Actions
 (`.github/workflows/tests.yml`) runs them on SQLite and PostgreSQL on every push.

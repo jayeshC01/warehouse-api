@@ -63,6 +63,9 @@ else:
 AUTH_TOKEN_LIFETIME = timedelta(hours=1)
 MAX_REQUEST_BODY_BYTES = 64 * 1024
 
+# Daily cleanup thread in each server process; set false when the host's cron runs `manage.py daily_cleanup`
+IN_PROCESS_SCHEDULER = os.environ.get("IN_PROCESS_SCHEDULER", "true").strip().lower() != "false"
+
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": ["warehouse.security.token_authentication_filter.TokenAuthenticationFilter"],
     "UNAUTHENTICATED_USER": None,

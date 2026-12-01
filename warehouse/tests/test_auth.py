@@ -4,7 +4,6 @@ from datetime import timedelta
 from io import StringIO
 from unittest import mock
 
-from django.core.cache import cache
 from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.utils import timezone
@@ -13,6 +12,7 @@ from rest_framework.test import APITestCase
 
 from warehouse.model.constants.user_constants import AccountStatus, Role
 from warehouse.model.db.auth_token import AuthToken
+from warehouse.model.db.login_attempt import LoginAttempt
 from warehouse.model.db.user import User
 from warehouse.resources.error_handler import error_handler
 from warehouse.security import login_attempt_guard, password_encoder
@@ -34,13 +34,13 @@ class AuthTestCase(APITestCase):
         cls.technician = create_user("tech1", Role.TECHNICIAN)
 
     def setUp(self):
-        cache.clear()
+        LoginAttempt.objects.all().delete()
 
     def login(self, username, password=PASSWORD):
         return self.client.post("/api/auth/login/", {"username": username, "password": password}, format="json")
 
     def token_of(self, user) -> str:
-        cache.clear()  # Logins made only to get a token shouldn't count towards the rate limit
+        LoginAttempt.objects.all().delete()  # Logins made only to get a token shouldn't count towards the lockout
         response = self.login(user.username)
         self.assertEqual(response.status_code, 200, response.content)
         return response.json()["token"]
@@ -144,7 +144,7 @@ class AuthTest(AuthTestCase):
         for (method, path), by_caller in expected.items():
             for caller, status in by_caller.items():
                 with self.subTest(method=method, path=path, caller=caller or "anonymous"):
-                    cache.clear()
+                    LoginAttempt.objects.all().delete()
                     self.use_token(None)
                     if caller:
                         self.use_token_of(users[caller])
@@ -221,15 +221,21 @@ class AuthTest(AuthTestCase):
                                     HTTP_TRANSFER_ENCODING="chunked")
         self.assertEqual((response.status_code, response.json()["code"]), (411, "LENGTH_REQUIRED"))
 
-    def test_purge_deletes_only_expired_tokens(self):
+    def test_daily_cleanup_deletes_expired_tokens_and_old_failed_logins(self):
         self.token_of(self.technician)
         expired = self.token_of(self.auditor)
         AuthToken.objects.filter(user=self.auditor).update(expires_at=timezone.now() - timedelta(seconds=1))
+        self.login("tech1", "wrong-password-x")
+        self.login("auditor1", "wrong-password-x")
+        LoginAttempt.objects.filter(attempt_key__startswith="tech1").update(
+            last_failure_at=timezone.now() - timedelta(minutes=16))
 
         output = StringIO()
-        call_command("purge_expired_tokens", stdout=output)
+        call_command("daily_cleanup", stdout=output)
 
-        self.assertIn("Deleted 1 expired tokens.", output.getvalue())
+        self.assertIn("Daily cleanup done.", output.getvalue())
+        self.assertEqual([k.split("|")[0] for k in LoginAttempt.objects.values_list("attempt_key", flat=True)],
+                         ["auditor1"])
         self.assertEqual(list(AuthToken.objects.values_list("user__username", flat=True)), ["tech1"])
         self.use_token(expired)
         self.assertEqual(self.client.get("/api/auth/me/").status_code, 401)
