@@ -33,6 +33,8 @@ MIDDLEWARE = [
     "warehouse.config.request_logging_filter.RequestLoggingFilter",
     "django.middleware.security.SecurityMiddleware",
     "corsheaders.middleware.CorsMiddleware",
+    "warehouse.config.http_filters.RequestSizeLimitFilter",
+    "warehouse.config.http_filters.NoStoreFilter",
     "django.middleware.common.CommonMiddleware",
 ]
 
@@ -57,6 +59,7 @@ else:
 
 # Security
 AUTH_TOKEN_LIFETIME = timedelta(hours=1)
+MAX_REQUEST_BODY_BYTES = 64 * 1024
 
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": ["warehouse.security.token_authentication_filter.TokenAuthenticationFilter"],
@@ -71,6 +74,9 @@ REST_FRAMEWORK = {
 
 # CORS
 CORS_ALLOWED_ORIGINS = env_list("CORS_ALLOWED_ORIGINS")
+CORS_ALLOW_HEADERS = ["accept", "authorization", "content-type", "idempotency-key", "x-request-id"]
+# Response headers the UI may read
+CORS_EXPOSE_HEADERS = ["X-Request-Id", "Retry-After", "Idempotent-Replayed"]
 if not IS_PRODUCTION:
     # Any local port for the dev server
     CORS_ALLOWED_ORIGIN_REGEXES = [r"^http://(localhost|127\.0\.0\.1)(:\d+)?$"]
@@ -85,6 +91,8 @@ if IS_PRODUCTION:
     SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
     SECURE_SSL_REDIRECT = True
     SECURE_HSTS_SECONDS = 3600
+    # Hosting platforms often probe health over internal plain HTTP and expect a 200, not a redirect
+    SECURE_REDIRECT_EXEMPT = [r"^$", r"^health/$"]
 
 # Logging
 LOGGING = {

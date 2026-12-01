@@ -1,3 +1,5 @@
+import logging
+
 from django.db import IntegrityError, transaction
 
 from warehouse.model.constants.user_constants import Role
@@ -122,3 +124,23 @@ class UserAdminTest(AuthTestCase):
     def test_unknown_user_is_not_found(self):
         response = self.client.post("/api/users/no-such-id/block/")
         self.assertEqual((response.status_code, response.json()["code"]), (404, "USER_NOT_FOUND"))
+
+    def test_admin_actions_are_written_to_the_audit_log(self):
+        logging.disable(logging.NOTSET)
+        self.addCleanup(logging.disable, logging.WARNING)
+        with self.assertLogs("warehouse.audit", "INFO") as logs, self.captureOnCommitCallbacks(execute=True):
+            self.client.post(f"/api/users/{self.technician.id}/block/")
+            self.client.put(f"/api/users/{self.technician.id}/password/", {"password": NEW_PASSWORD}, format="json")
+        self.assertEqual(logs.output, [
+            "INFO:warehouse.audit:admin1 blocked 'tech1'",
+            "INFO:warehouse.audit:admin1 reset the password of 'tech1'",
+        ])
+
+    def test_retried_create_with_the_same_idempotency_key_returns_the_original_user(self):
+        body = {"username": "ravi", "password": NEW_PASSWORD, "role": "TECHNICIAN"}
+        first = self.client.post("/api/users/", body, format="json", HTTP_IDEMPOTENCY_KEY="create-ravi-1")
+        retry = self.client.post("/api/users/", body, format="json", HTTP_IDEMPOTENCY_KEY="create-ravi-1")
+
+        self.assertEqual((retry.status_code, retry.json()), (201, first.json()))
+        self.assertEqual(retry["Idempotent-Replayed"], "true")
+        self.assertEqual(User.objects.filter(username="ravi").count(), 1)

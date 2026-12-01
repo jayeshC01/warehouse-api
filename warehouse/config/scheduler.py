@@ -11,6 +11,7 @@ import time
 from django.db import close_old_connections
 
 from warehouse.security import token_service
+from warehouse.services import idempotency_service
 
 logger = logging.getLogger(__name__)
 
@@ -18,8 +19,9 @@ DAY_SECONDS = 24 * 60 * 60
 _started = False
 
 
-def purge_expired_tokens() -> None:
+def daily_cleanup() -> None:
     logger.info("Purged %d expired login tokens", token_service.purge_expired())
+    logger.info("Purged %d idempotency keys older than 24 hours", idempotency_service.purge_old())
 
 
 def _run_daily(job) -> None:
@@ -38,4 +40,4 @@ def start() -> None:
     if _started:
         return
     _started = True
-    threading.Thread(target=_run_daily, args=(purge_expired_tokens,), name="purge-expired-tokens", daemon=True).start()
+    threading.Thread(target=_run_daily, args=(daily_cleanup,), name="daily-cleanup", daemon=True).start()

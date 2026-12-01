@@ -195,3 +195,12 @@ class AuthTest(AuthTestCase):
         self.assertEqual(list(AuthToken.objects.values_list("user__username", flat=True)), ["tech1"])
         self.use_token(expired)
         self.assertEqual(self.client.get("/api/auth/me/").status_code, 401)
+
+    def test_api_responses_are_not_cached(self):
+        response = self.login("tech1")
+        self.assertEqual(response["Cache-Control"], "no-store")
+
+    def test_oversized_request_body_is_refused(self):
+        body = '{"username": "tech1", "password": "' + "x" * 70_000 + '"}'
+        response = self.client.post("/api/auth/login/", body, content_type="application/json")
+        self.assertEqual((response.status_code, response.json()["code"]), (413, "PAYLOAD_TOO_LARGE"))

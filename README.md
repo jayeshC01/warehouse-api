@@ -1,27 +1,141 @@
 # warehouse-api
 
-Django REST Framework API for the warehouse management system.
+Django REST Framework API for the warehouse management system: token login with roles (admin, auditor,
+technician), user administration, a 5x5 warehouse map with pallet load/unload, shuttle status and an
+auditor dashboard with 7-day occupancy history.
 
-Supported Python: 3.11 to 3.14.
+- Supported Python: 3.11 to 3.14 (CI runs 3.13).
+- Local and evaluation database: SQLite, no database server needed. Hosted: PostgreSQL.
 
-## Start locally
+## Features
+
+**Access and security**
+- **Token login** with roles ADMIN, AUDITOR, TECHNICIAN; tokens expire after 1 hour and are revoked on
+  logout, block or password reset. Role and status are re-read on every request, so changes apply at once.
+  → [Authentication](#authentication)
+- **Role-based access on every endpoint**, enforced by the API (not just hidden in the UI); everything
+  requires login unless explicitly public. → [Role access](#role-access)
+- **Login lockout** (rate limiting): 3 failed attempts for a username from one IP lock it for 60 seconds;
+  a forged `X-Forwarded-For` can't get around it. → [Authentication](#authentication)
+- **Password policy** 12-128 characters, no spaces, with a message naming the exact rule broken; passwords
+  hashed with PBKDF2, tokens stored only as SHA-256 hashes.
+- **HTTP hardening**: `Cache-Control: no-store`, 64 KB body limit, JSON only, CORS limited to the UI,
+  HTTPS redirect and HSTS when hosted. → [HTTP hardening](#http-hardening)
+
+**Warehouse**
+- **User administration** for admins: create users, change role, reset password, block/unblock;
+  paginated user list. → [User administration](#user-administration-admin-only)
+- **Warehouse map** of 25 locations with pallet details, **load** and **unload** with business rules
+  (one pallet per location, A1 is the transfer point, unique pallet number/barcode in stock, stale-map
+  protection). → [Warehouse](#warehouse)
+- **Shuttle status** from the database. → [Warehouse](#warehouse)
+- **Auditor dashboard**: current counts, 7-day occupancy history, recent activity, searchable paginated
+  pallet list. → [Auditor dashboard](#auditor-dashboard-auditor-and-admin)
+
+**Reliability and operations**
+- **Atomic, race-safe writes**: every change runs in a transaction; database constraints and row locks
+  keep simultaneous requests correct. → [Data integrity and concurrency](#data-integrity-and-concurrency)
+- **Idempotency keys**: a retried or double-clicked create user, load or unload with the same
+  `Idempotency-Key` runs once and gets the original response back. → [Idempotency](#idempotency)
+- **One error format** for every failure: `{code, message, requestId}`, from a global error handler;
+  internal details never reach the client. → [Errors](#errors)
+- **Request tracing**: every request gets a request ID, returned in the `X-Request-Id` header and every
+  error body, and printed on every log line for that request. → [Logging](#logging)
+- **Access log**: one line per request with method, path, status and duration. → [Logging](#logging)
+- **Audit log** of who did what: logins, user administration and stock operations. → [Logging](#logging)
+- **Security event log**: failed logins, lockouts, blocked users trying to log in. → [Logging](#logging)
+- **Daily scheduler** deleting expired tokens and idempotency keys older than 24 hours. → [Authentication](#authentication)
+- **Health check** that verifies the database (`/health/`).
+- **Versioned SQL migrations** (Flyway style) and a **re-runnable seed** with demo accounts and sample
+  history. → [Database](#database)
+- **Tests and CI**: 48 tests, run by GitHub Actions on SQLite and PostgreSQL. → [Tests](#tests)
+
+## First-time local setup
+
+macOS / Linux shown; on Windows use `.venv\Scripts\activate` and set the variables in your shell.
+
+**1. Clone and create a virtual environment**
 
 ```bash
+git clone https://github.com/jayeshC01/warehouse-api.git
+cd warehouse-api
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env            # then put your own disposable passwords in it
+```
+
+**2. Create your `.env`**
+
+```bash
+cp .env.example .env
+```
+
+Edit `.env` and give each demo account its own disposable password (12-128 characters, no spaces).
+One way to generate one: `python3 -c "import secrets; print(secrets.token_urlsafe(18))"`.
+Optionally set `SQLITE_PATH=./local.sqlite3` (default `./db.sqlite3`). `.env` is git-ignored; never commit it.
+
+**3. Load the variables, create the schema and seed**
+
+```bash
 set -a; source .env; set +a
 python manage.py migrate --noinput
-python manage.py seed_demo      # creates/updates the three demo accounts
+python manage.py seed_demo
+```
+
+`migrate` runs the versioned SQL files (tables, the 25 locations, the shuttle). `seed_demo` creates the
+three demo accounts from the `EVAL_*` variables and adds 21 sample pallets with 7 days of history.
+Both are safe to run again: nothing is duplicated and non-demo users and pallets are left alone.
+
+**4. Start the server**
+
+```bash
 python manage.py runserver 127.0.0.1:8000 --noreload
 ```
 
-Check it is up: `curl http://127.0.0.1:8000/health/` returns `{"status": "ok"}`.
+**5. Check it works**
 
-Set `SQLITE_PATH` to choose the SQLite file (default `./db.sqlite3`). See `.env.example` for all variables.
+```bash
+curl http://127.0.0.1:8000/health/
+# {"status": "ok"}
 
-`seed_demo` is safe to run repeatedly: it updates the same three users and never touches other accounts.
+TOKEN=$(curl -s -X POST http://127.0.0.1:8000/api/auth/login/ -H "Content-Type: application/json" \
+  -d "{\"username\":\"$EVAL_ADMIN_USERNAME\",\"password\":\"$EVAL_ADMIN_PASSWORD\"}" | python3 -c "import sys,json;print(json.load(sys.stdin)['token'])")
+curl http://127.0.0.1:8000/api/locations/ -H "Authorization: Token $TOKEN"
+```
+
+**6. Run the tests**
+
+```bash
+python manage.py test
+```
+
+Every new terminal needs `source .venv/bin/activate` and `set -a; source .env; set +a` again.
+
+### Or with Docker
+
+```bash
+cp .env.example .env     # set the passwords as in step 2
+docker compose up --build
+```
+
+This migrates, seeds and serves the API on http://localhost:8000, with the database in a Docker volume.
+Restarting repeats migrate and seed safely.
+
+## Environment variables
+
+| Variable | Used for |
+|---|---|
+| `EVAL_ADMIN_USERNAME`, `EVAL_ADMIN_PASSWORD` | Demo admin created by `seed_demo` |
+| `EVAL_AUDITOR_USERNAME`, `EVAL_AUDITOR_PASSWORD` | Demo auditor |
+| `EVAL_TECHNICIAN_USERNAME`, `EVAL_TECHNICIAN_PASSWORD` | Demo technician |
+| `SQLITE_PATH` | SQLite file; when set, SQLite is used even if `DATABASE_URL` is set |
+| `DJANGO_ALLOWED_HOSTS` | Comma-separated host names (default `127.0.0.1,localhost`) |
+| `CORS_ALLOWED_ORIGINS` | UI origins allowed to call the API; locally any `localhost` port is allowed |
+| `DJANGO_ENV=production` | Hosted mode: requires `DJANGO_SECRET_KEY`, turns on HTTPS redirect and HSTS |
+| `DJANGO_SECRET_KEY` | Required in production |
+| `DATABASE_URL` | Hosted PostgreSQL, e.g. `postgres://user:pass@host:5432/db` (needs `requirements-prod.txt`) |
+
+`evaluation.json` tells the evaluator to run `seed_demo` and to use `/health/` as the ready check.
 
 ## Authentication
 
@@ -29,14 +143,28 @@ Set `SQLITE_PATH` to choose the SQLite file (default `./db.sqlite3`). See `.env.
 - Send the token on every other request: `Authorization: Token <token>`. It expires after 1 hour.
 - `GET /api/auth/me/` returns the current user; `POST /api/auth/logout/` ends that login.
 - The token filter (`warehouse/security/token_authentication_filter.py`) resolves the token and puts the
-  user in `request.user`. Role and status are read from the database on every request, so a role change or a block
-  applies immediately, even to tokens issued earlier.
+  user in `request.user`. Role and status are read from the database on every request, so a role change
+  or a block applies immediately, even to tokens issued earlier.
+- Tokens are random and only their SHA-256 hash is stored; passwords are hashed with PBKDF2.
 - Usernames are case-insensitive: `Ravi` and `ravi` are the same account.
 - After 3 failed attempts for a username from one IP, login for that username from that IP is locked
-  for 60 seconds (`429 LOGIN_LOCKED`). A successful login resets the count. Failed and blocked logins are
-  logged with the username and client IP.
+  for 60 seconds (`429 LOGIN_LOCKED`). A successful login resets the count.
 - Expired tokens are deleted by a daily job inside the server (`python manage.py purge_expired_tokens`
   does the same on demand).
+
+## Role access
+
+| | Admin | Auditor | Technician | Not logged in |
+|---|---|---|---|---|
+| Health check | ✓ | ✓ | ✓ | ✓ |
+| Login | ✓ | ✓ | ✓ | ✓ |
+| Map, pallet details, shuttle, own profile, logout | ✓ | ✓ | ✓ | 401 |
+| Load, unload | ✓ | 403 | ✓ | 401 |
+| Dashboard, pallet list | ✓ | ✓ | 403 | 401 |
+| User administration | ✓ | 403 | 403 | 401 |
+
+Enforced by `HasRole` (`warehouse/security/role_permission.py`) from each endpoint's `allowed_roles`.
+`401` means not logged in or session ended; `403` means logged in without the right role.
 
 ## User administration (admin only)
 
@@ -54,15 +182,13 @@ Set `SQLITE_PATH` to choose the SQLite file (default `./db.sqlite3`). See `.env.
 - Blocking or resetting a password logs the user out of every session.
 - Access is removed by blocking rather than deleting, so the user's name stays on the records they created.
 - Usernames: 3-150 characters, letters, digits, `.`, `_`, `-`, unique ignoring case. Passwords: 12-128
-  characters, no spaces.
+  characters, no spaces; a rejected password gets a message naming the rule it broke.
 
 ## Warehouse
 
 The floor is a 5x5 grid, A1 to E5. A1 is the transfer point; the other 24 locations hold one pallet each.
-The 25 locations and the shuttle are inserted by the SQL migrations; `seed_demo` adds 21 sample pallets
-(9 in stock, 12 unloaded) spread over the past 7 days, once.
 
-| Method | Path | Roles | Body |
+| Method | Path | Roles | Body / result |
 |---|---|---|---|
 | GET | `/api/locations/` | All | All 25 locations in row order, each with its pallet or `null` |
 | GET | `/api/locations/{code}/` | All | One location and its pallet |
@@ -70,7 +196,6 @@ The 25 locations and the shuttle are inserted by the SQL migrations; `seed_demo`
 | POST | `/api/locations/{code}/unload/` | Technician, Admin | `{palletId}` of the pallet the user saw |
 | GET | `/api/shuttle/` | All | `{id, status, batteryPercent}` |
 
-Rules:
 - Loading into an occupied location gives `409 LOCATION_OCCUPIED`; unloading an empty one `409 LOCATION_EMPTY`.
   A1 can't be loaded or unloaded (`409 NOT_A_STORAGE_LOCATION`).
 - Pallet number and barcode are stored in upper case and must be unique among pallets in stock
@@ -78,8 +203,52 @@ Rules:
 - Unload sends the id of the pallet shown on the map. If another session has since replaced that pallet,
   the unload is refused with `409 PALLET_CHANGED` instead of removing a different pallet.
 - Unloaded pallets are kept with status `UNLOADED`, when and by whom; this is the occupancy history.
-- One pallet per location, and unique pallet number/barcode in stock, are enforced by partial unique
-  indexes, so two simultaneous loads can't both succeed.
+- One pallet per location and unique pallet number/barcode in stock are enforced by partial unique
+  indexes, so two simultaneous loads can't both succeed. Every write runs in a transaction.
+
+## Data integrity and concurrency
+
+Several people can use the system at once (two technicians, several tabs), so every write is designed to
+stay correct when requests arrive together:
+
+- **Transactions**: each service method that writes runs in one database transaction
+  (`@transaction.atomic`, like Spring's `@Transactional`): it commits only if the whole operation succeeds
+  and rolls back on any exception. For example blocking a user and ending their sessions happen together
+  or not at all.
+- **Database constraints as the final guard**: partial unique indexes allow only one in-stock pallet per
+  location and unique pallet numbers/barcodes in stock; a `LOWER(username)` unique index makes usernames
+  unique ignoring case; check constraints reject bad values. Two simultaneous loads into one cell: one
+  succeeds, the other gets `409 LOCATION_OCCUPIED`.
+- **Row locks**: unload locks the pallet row, so two simultaneous unloads can't both succeed. User changes
+  and login lock the user row, so a password reset can't be beaten by a login already in progress.
+- **Stale screens**: unload carries the id of the pallet the user saw; if it has changed, `409 PALLET_CHANGED`.
+- Verified with simultaneous requests on SQLite and PostgreSQL.
+
+## Idempotency
+
+A double-click or a network retry can send the same request twice, and when the first response is lost
+the client can't tell whether it worked. The operations that create or remove something accept an
+`Idempotency-Key` header (1-100 letters, digits, `-`, `_`; the UI sends a new UUID per user action):
+
+| Endpoint | Without a key, a duplicate gets | With the same key, a duplicate gets |
+|---|---|---|
+| `POST /api/locations/{code}/load/` | `409 LOCATION_OCCUPIED` | the original `201` response |
+| `POST /api/locations/{code}/unload/` | `409 LOCATION_EMPTY` | the original `200` response |
+| `POST /api/users/` | `409 USERNAME_TAKEN` | the original `201` response |
+
+Either way the operation never runs twice; the key makes the retry report success correctly.
+
+- Keys are per user and stored in `idempotency_keys` with a hash of method, path and body. A replayed
+  response has the header `Idempotent-Replayed: true`.
+- The same key with a different request gets `422 IDEMPOTENCY_KEY_REUSED`.
+- The key row is written in the same transaction as the operation. Two identical requests at the same
+  moment: the second waits on the unique `(user_id, idempotency_key)` index and then replays the first
+  one's response (verified on SQLite and PostgreSQL).
+- Only successful responses are remembered: if the operation fails, the key is rolled back with it, so a
+  later retry with the same key runs again.
+- Keys are kept for 24 hours and then deleted by the daily job.
+- Changing a role, blocking, unblocking and resetting a password are naturally idempotent (repeating them
+  gives the same result), so they don't need a key.
 
 ## Auditor dashboard (auditor and admin)
 
@@ -97,57 +266,138 @@ Rules:
 
 ## Errors
 
-Every error has the same body, built by `warehouse/resources/error_handler.py`:
+Every error has the same body, built by the global handler in `warehouse/resources/error_handler.py`:
 
 ```json
-{"code": "SESSION_EXPIRED", "message": "Your session has expired. Please log in again.",
+{"code": "LOCATION_OCCUPIED", "message": "That location already holds a pallet. Choose a free location.",
  "requestId": "6f2d6a31-..."}
 ```
 
-`code` is a stable value for clients; the HTTP status carries the status. `requestId` is also sent as
-the `X-Request-Id` header and printed on every log line for that request, so an error can be traced
-in the logs. A caller can pass its own `X-Request-Id`.
+`code` is a stable value for clients and the HTTP status carries the status. Unexpected errors return
+`500 SERVER_ERROR` with a generic message; the details go only to the log.
 
-## Run with Docker
+## Logging
 
-```bash
-cp .env.example .env     # put your own disposable demo passwords in it
-docker compose up --build
+All logs go to standard output (the console locally, the platform's log viewer when hosted), one line
+per event, in this format:
+
+```
+<time> <level> [<request id>] <logger> - <message>
 ```
 
-This applies the SQL migrations, seeds the demo accounts and serves the API on http://localhost:8000.
-Restarting re-runs both steps safely.
+Example of one technician session:
+
+```
+2026-12-01 09:03:17,763 INFO  [7045cead-...] warehouse.audit - 'demo_technician' logged in from ip=127.0.0.1
+2026-12-01 09:03:17,764 INFO  [7045cead-...] warehouse.config.request_logging_filter - POST /api/auth/login/ -> 200 (182 ms)
+2026-12-01 09:03:17,774 INFO  [5acc2b46-...] warehouse.audit - demo_technician loaded pallet AUDIT-1 (Audit check, qty 3) into C5
+2026-12-01 09:03:17,775 INFO  [5acc2b46-...] warehouse.config.request_logging_filter - POST /api/locations/C5/load/ -> 201 (9 ms)
+2026-12-01 09:03:20,102 WARNING [9b1e...] warehouse.resources.error_handler - 409 LOCATION_OCCUPIED: That location already holds a pallet. Choose a free location.
+2026-12-01 09:03:20,103 WARNING [9b1e...] warehouse.config.request_logging_filter - POST /api/locations/C5/load/ -> 409 (4 ms)
+```
+
+| What | Logger | Level | Example |
+|---|---|---|---|
+| **Request ID** on every line | all | | Taken from an inbound `X-Request-Id` if it is short and plain (letters, digits, `-`), otherwise a new UUID. Returned in the `X-Request-Id` response header and in every error body, so a user's error can be found in the log. |
+| **Access log**: one line per request | `warehouse.config.request_logging_filter` | INFO (2xx/3xx), WARNING (4xx), ERROR (5xx) | `GET /api/locations/ -> 200 (3 ms)` |
+| **Audit log**: who did what, written only once the change has committed (`transaction.on_commit`) | `warehouse.audit` | INFO | `demo_admin blocked 'kiran'`, `demo_admin changed the role of 'kiran' to AUDITOR`, `demo_admin reset the password of 'kiran'`, `demo_technician unloaded pallet P-100 from B2`, login and logout |
+| **Security events** | `warehouse.services.auth_service` | WARNING | `Failed login for username='kiran' from ip=10.0.0.5`, `... (now locked)`, `Blocked user 'kiran' tried to log in` |
+| **Handled errors** (4xx) | `warehouse.resources.error_handler` | WARNING | `404 LOCATION_NOT_FOUND: Location not found. Use A1 to E5.` |
+| **Unexpected errors** (5xx) | `warehouse.resources.error_handler` | ERROR, with stack trace | `Unhandled exception` + traceback; the client only gets the generic message |
+| **Database problems** | `warehouse.resources.error_handler`, `warehouse.resources.health_resource` | ERROR | `Database error`, `Health check: database unreachable` |
+| **Idempotent replays** | `warehouse.services.idempotency_service` | INFO / WARNING | `Replayed the response for Idempotency-Key 'a1b2…'`, key reused for a different request |
+| **Scheduled jobs** | `warehouse.config.scheduler` | INFO / ERROR | `Purged 3 expired login tokens`, `Purged 12 idempotency keys older than 24 hours` |
+
+Never logged: passwords, tokens, request bodies. Usernames are logged quoted (`%r`), so a username with a
+line break can't fake an extra log line.
+
+Useful filters: `grep warehouse.audit` for the audit trail, `grep <request id>` for everything about one
+request, `grep "Failed login"` for password guessing. Logging is configured in `LOGGING` in
+`config/settings.py`; during tests it is silenced below ERROR.
+
+## HTTP hardening
+
+- API responses are sent with `Cache-Control: no-store` (they carry tokens and stock data).
+- Request bodies over 64 KB are refused with `413 PAYLOAD_TOO_LARGE` before they are read.
+- Only JSON is accepted and returned. CORS allows only the configured UI origins, the headers
+  `Authorization`, `Content-Type`, `Idempotency-Key`, `X-Request-Id`, and lets the UI read
+  `X-Request-Id`, `Retry-After` and `Idempotent-Replayed`.
+- Hosted (`DJANGO_ENV=production`): HTTPS redirect and HSTS, except `/` and `/health/` so platform
+  health checks over internal HTTP get a 200; the client IP is read from one trusted proxy only.
 
 ## Database
 
-The schema is hand-written SQL in `warehouse/db/migration/`, versioned Flyway style
-(`V1.1__create_users_table.sql`, `V1.2__create_auth_tokens_table.sql`, ...): `V1.x` is the initial
-schema, one file per table, and `V2` onwards are later changes. Applied files are never edited. Each file has a thin Django
-migration in `warehouse/migrations/`, so `python manage.py migrate` applies them in order and records
-them. The SQL runs unchanged on SQLite (local, evaluation) and PostgreSQL (hosted).
+The schema is hand-written SQL in `warehouse/db/migration/`, versioned Flyway style: `V1.x` is the
+initial schema, one file per table, and `V2` onwards are later changes. Applied files are never edited.
+Each file has a thin Django migration in `warehouse/migrations/`, so `python manage.py migrate` applies
+them in order and records them. The SQL runs unchanged on SQLite and PostgreSQL.
 
-Demo accounts are not in the SQL: their passwords come from the `EVAL_*` variables, so `seed_demo`
-creates them.
-
-## Code layout
-
-| Path | Contents |
+| File | Table |
 |---|---|
-| `config/` | Django settings, URL routes, WSGI entry point |
-| `warehouse/db/migration/` | Versioned SQL schema |
-| `warehouse/model/db/` | Models mapped onto the SQL tables |
-| `warehouse/model/constants/` | Enums such as `Role`, `AccountStatus` |
-| `warehouse/model/request/` | Request classes (validate the body) |
-| `warehouse/model/response/` | Response classes, including `ErrorResponse` |
-| `warehouse/model/exception/` | API exceptions |
-| `warehouse/security/` | Token filter, role permission, token service, password encoder, login lockout |
-| `warehouse/services/` | Business logic |
-| `warehouse/resources/` | Endpoints, global error handler, health check |
-| `warehouse/config/` | Request logging filter (request ID, access log), daily scheduler |
-| `warehouse/management/commands/` | `seed_demo` (demo accounts and sample pallets), `purge_expired_tokens` |
+| `V1.1__create_users_table.sql` | `users`: id, username (unique ignoring case), password hash, role, status |
+| `V1.2__create_auth_tokens_table.sql` | `auth_tokens`: token hash, user, expiry |
+| `V1.3__create_locations_table.sql` | `locations`: the 25 cells, A1 as `TRANSFER`, the rest `STORAGE` (rows inserted here) |
+| `V1.4__create_pallets_table.sql` | `pallets`: details, location, status, loaded/unloaded at and by |
+| `V1.5__create_shuttles_table.sql` | `shuttles`: id, status, battery (one row inserted here) |
+| `V1.6__create_idempotency_keys_table.sql` | `idempotency_keys`: user, key, request hash, stored response |
+
+Demo accounts and sample pallets are not in the SQL: passwords come from the `EVAL_*` variables and the
+sample dates are relative to the setup day, so `seed_demo` creates them.
+
+## Repository structure
+
+```
+warehouse-api/
+├── manage.py
+├── requirements.txt              Django, DRF, CORS, dj-database-url (local and evaluation)
+├── requirements-prod.txt         + PostgreSQL driver and gunicorn (hosted)
+├── .env.example                  variable names with placeholder values
+├── evaluation.json               setup command and ready path for the evaluator
+├── Dockerfile, docker-compose.yml, .dockerignore
+├── .github/workflows/tests.yml   CI: checks and tests on SQLite and PostgreSQL
+├── config/                       Django project
+│   ├── settings.py               database, security, CORS, logging
+│   ├── urls.py                   every route
+│   └── wsgi.py                   server entry point; starts the scheduler
+└── warehouse/                    the application
+    ├── db/
+    │   ├── migration/            versioned SQL (V1.1 … V1.6)
+    │   └── flyway.py             runs a SQL file from a Django migration
+    ├── migrations/               one thin migration per SQL file
+    ├── models.py                 registers the models with Django
+    ├── model/
+    │   ├── constants/            Role, AccountStatus, LocationType, PalletStatus, ShuttleStatus
+    │   ├── db/                   User, AuthToken, Location, Pallet, Shuttle, IdempotencyKey (mapped onto the SQL tables)
+    │   ├── request/              request classes: validate incoming bodies and query parameters
+    │   ├── response/             response classes, ErrorResponse, PageResponse
+    │   └── exception/            business exceptions (auth, user, warehouse, request)
+    ├── security/
+    │   ├── token_authentication_filter.py   reads the token, loads the user into request.user
+    │   ├── role_permission.py               HasRole: checks request.user.role against the endpoint
+    │   ├── token_service.py                 issue, resolve, revoke, purge tokens
+    │   ├── password_encoder.py              hashing and the password policy
+    │   └── login_attempt_guard.py           3-strike lockout
+    ├── services/                 business logic and transactions: auth, user, warehouse, dashboard, idempotency
+    ├── resources/                endpoints, global error handler, health check
+    ├── config/
+    │   ├── request_logging_filter.py        request ID and access log
+    │   ├── http_filters.py                  body size limit, no-store header
+    │   ├── audit_log.py                     audit lines written on commit
+    │   └── scheduler.py                     daily cleanup of expired tokens and old idempotency keys
+    ├── management/commands/      seed_demo, purge_expired_tokens
+    └── tests/                    test_auth, test_users, test_warehouse, test_dashboard
+```
+
+A request flows: `request_logging_filter` (request ID) → security and size filters → token filter
+(`request.user`) → `HasRole` → resource (validates with a request class) → service (transaction) →
+response class → JSON. Any exception on the way ends in the global error handler.
 
 ## Tests
 
 ```bash
 python manage.py test
 ```
+
+48 tests covering login and lockout, roles on every route, user administration, load/unload rules,
+stale-map unloads, idempotent retries, the dashboard history, seeding and the HTTP filters. GitHub Actions
+(`.github/workflows/tests.yml`) runs them on SQLite and PostgreSQL on every push.

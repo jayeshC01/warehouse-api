@@ -16,6 +16,7 @@ from warehouse.model.exception.auth_exceptions import (
     LoginLockedException,
     SessionExpiredException,
 )
+from warehouse.model.exception.request_exceptions import IdempotencyKeyReusedException, PayloadTooLargeException
 from warehouse.model.exception.user_exceptions import (
     AdminAccountProtectedException,
     UsernameTakenException,
@@ -52,6 +53,8 @@ class ErrorHandler:
             PalletAlreadyInStockException: self.handle_pallet_already_in_stock,
             PalletChangedException: self.handle_pallet_changed,
             ShuttleNotFoundException: self.handle_shuttle_not_found,
+            PayloadTooLargeException: self.handle_payload_too_large,
+            IdempotencyKeyReusedException: self.handle_idempotency_key_reused,
             exceptions.NotAuthenticated: self.handle_not_authenticated,
             exceptions.PermissionDenied: self.handle_access_denied,
             exceptions.ValidationError: self.handle_validation_failed,
@@ -125,6 +128,12 @@ class ErrorHandler:
         detail = exc.detail if isinstance(exc.detail, dict) else {"request": exc.detail}
         errors = [f"{field}: {messages[0]}" for field, messages in detail.items()]
         return self._error(400, "VALIDATION_FAILED", " ".join(errors))
+
+    def handle_payload_too_large(self, exc):
+        return self._error(413, "PAYLOAD_TOO_LARGE", "The request body is too large.")
+
+    def handle_idempotency_key_reused(self, exc):
+        return self._error(422, "IDEMPOTENCY_KEY_REUSED", "This Idempotency-Key was already used for a different request.")
 
     def handle_malformed_body(self, exc):
         return self._error(400, "MALFORMED_BODY", "Malformed request body. Please check the request and try again.")

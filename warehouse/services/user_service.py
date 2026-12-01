@@ -38,11 +38,12 @@ def change_role(user_id: str, role: str) -> UserResponse:
 
 
 @transaction.atomic
-def reset_password(user_id: str, password: str) -> None:
+def reset_password(user_id: str, password: str) -> UserResponse:
     user = _managed_user(user_id)
     user.password_hash = password_encoder.encode(password)
     user.save(update_fields=["password_hash"])
     token_service.revoke_all(user)
+    return UserResponse.from_user(user)
 
 
 @transaction.atomic

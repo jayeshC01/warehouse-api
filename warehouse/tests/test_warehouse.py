@@ -126,3 +126,34 @@ class WarehouseTest(AuthTestCase):
         self.use_token_of(self.auditor)
         history = self.client.get("/api/dashboard/").json()["history"]
         self.assertEqual([day["occupied"] for day in history], [5, 8, 11, 8, 10, 12, 9])
+
+    def test_retried_load_and_unload_with_the_same_idempotency_key_run_once(self):
+        self.use_token_of(self.technician)
+        first = self.client.post("/api/locations/B2/load/", PALLET, format="json", HTTP_IDEMPOTENCY_KEY="load-1")
+        retry = self.client.post("/api/locations/B2/load/", PALLET, format="json", HTTP_IDEMPOTENCY_KEY="load-1")
+        self.assertEqual((retry.status_code, retry.json()), (201, first.json()))
+        self.assertEqual(retry["Idempotent-Replayed"], "true")
+        self.assertEqual(Pallet.objects.count(), 1)
+
+        body = {"palletId": first.json()["pallet"]["id"]}
+        unloaded = self.client.post("/api/locations/B2/unload/", body, format="json", HTTP_IDEMPOTENCY_KEY="unload-1")
+        retry = self.client.post("/api/locations/B2/unload/", body, format="json", HTTP_IDEMPOTENCY_KEY="unload-1")
+        self.assertEqual((retry.status_code, retry.json()), (200, unloaded.json()))
+
+    def test_idempotency_key_reused_for_a_different_request_is_refused(self):
+        self.use_token_of(self.technician)
+        self.client.post("/api/locations/B2/load/", PALLET, format="json", HTTP_IDEMPOTENCY_KEY="key-1")
+        other = {**PALLET, "palletNumber": "P-999", "barcode": "OTHER0001"}
+        response = self.client.post("/api/locations/C2/load/", other, format="json", HTTP_IDEMPOTENCY_KEY="key-1")
+        self.assertEqual((response.status_code, response.json()["code"]), (422, "IDEMPOTENCY_KEY_REUSED"))
+        self.assertEqual(Pallet.objects.count(), 1)
+
+    def test_failed_request_is_not_remembered_under_its_idempotency_key(self):
+        self.use_token_of(self.technician)
+        self.load("B2")
+        other = {**PALLET, "palletNumber": "P-200", "barcode": "OTHER0002"}
+        refused = self.client.post("/api/locations/B2/load/", other, format="json", HTTP_IDEMPOTENCY_KEY="key-2")
+        self.assertEqual(refused.status_code, 409)
+        self.unload("B2")
+        retry = self.client.post("/api/locations/B2/load/", other, format="json", HTTP_IDEMPOTENCY_KEY="key-2")
+        self.assertEqual(retry.status_code, 201)
