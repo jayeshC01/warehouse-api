@@ -15,66 +15,83 @@ auditor dashboard with 7-day occupancy history.
 - **Demo usernames**: `demo_admin`, `demo_auditor`, `demo_technician`; passwords are submitted separately.
 - **Cold start**: the free instance sleeps after about 15 minutes idle; the first request then takes 30–60 s.
 
-## Features
+## Key features
 
 **Access and security**
-- **Token login** with roles ADMIN, AUDITOR, TECHNICIAN; tokens expire after 1 hour and are revoked on
-  logout, block or password reset. Role and status are re-read on every request, so changes apply at once.
-  → [Authentication](#authentication)
-- **Role-based access on every endpoint**, enforced by the API (not just hidden in the UI); everything
-  requires login unless explicitly public. → [Role access](#role-access)
-- **Login lockout** (rate limiting): 3 failed attempts for a username from one IP lock it for 60 seconds;
-  a forged `X-Forwarded-For` can't get around it. → [Authentication](#authentication)
-- **Request rate limits**: 120 requests/min per IP before login and 100/min per user after
-  (`429 RATE_LIMITED` with `Retry-After`), shared by all server processes. → [HTTP hardening](#http-hardening)
-- **Password policy** 12-128 characters, no spaces, with a message naming the exact rule broken; passwords
-  hashed with PBKDF2, tokens stored only as SHA-256 hashes.
-- **HTTP hardening**: `Cache-Control: no-store`, 64 KB body limit, JSON only, CORS limited to the UI,
-  HTTPS redirect and HSTS when hosted. → [HTTP hardening](#http-hardening)
+
+- **Token login** lets users sign in and stay signed in for a shift. Login returns a random token that is
+  valid for 1 hour; only its SHA-256 hash is stored, and logout, blocking or a password reset deletes it.
+  → [API endpoints](#api-endpoints)
+- **Role checks on every endpoint** stop users doing what their role doesn't allow, even when they call the
+  API directly. Each endpoint lists its allowed roles, and the role is re-read from the database on every
+  request, so a role change or a block applies immediately (`403 ACCESS_DENIED`).
+- **Login lockout** stops password guessing. Three failed attempts for one username from one IP lock it for
+  60 seconds (`429 LOGIN_LOCKED` with `Retry-After`). The counts are kept in the `login_attempts` table, so
+  every server process sees them, and a forged `X-Forwarded-For` header is ignored.
+- **Request rate limits** stop floods and runaway clients. Each IP may send 120 requests a minute before
+  login and each user 100 a minute after (`429 RATE_LIMITED` with `Retry-After`); the counts are kept in a
+  database cache table shared by all processes. → [HTTP hardening](#http-hardening)
+- **Password rules and hashing** protect accounts from weak or leaked passwords. Passwords must be 12–128
+  characters with no spaces, and a rejected one gets a message naming the rule it broke. They are hashed with
+  PBKDF2, and unknown usernames are checked against a dummy hash so the response time doesn't reveal which
+  usernames exist.
+- **HTTP hardening** keeps private data out of caches and refuses oversized or cross-site requests. Every
+  response has `Cache-Control: no-store`, bodies over 64 KB are refused, only JSON is accepted, CORS allows
+  only the UI's origin, and the hosted API redirects to HTTPS with HSTS. → [HTTP hardening](#http-hardening)
 
 **Warehouse**
-- **User administration** for admins: create users, change role, reset password, block/unblock;
-  paginated user list. → [User administration](#user-administration-admin-only)
-- **Warehouse map** of 25 locations with pallet details, **load** and **unload** with business rules
-  (one pallet per location, A1 is the transfer point, unique pallet number/barcode in stock, stale-map
-  protection). → [Warehouse](#warehouse)
-- **Shuttle status** from the database. → [Warehouse](#warehouse)
-- **Auditor dashboard**: current counts, 7-day occupancy history, recent activity, searchable paginated
-  pallet list. → [Auditor dashboard](#auditor-dashboard-auditor-and-admin)
 
-**Reliability and operations**
-- **Atomic, race-safe writes**: every change runs in a transaction; database constraints, pessimistic row
-  locks and optimistic version checks keep simultaneous requests correct and stop two admins overwriting
-  each other's changes. → [Data integrity and concurrency](#data-integrity-and-concurrency)
-- **Idempotency keys**: a retried or double-clicked create user, load or unload with the same
-  `Idempotency-Key` runs once and gets the original response back. → [Idempotency](#idempotency)
-- **One error format** for every failure: `{code, message, requestId}`, from a global error handler;
-  internal details never reach the client. → [Errors](#errors)
-- **Request tracing**: every request gets a request ID, returned in the `X-Request-Id` header and every
-  error body, and printed on every log line for that request. → [Logging](#logging)
-- **Access log**: one line per request with method, path, status and duration. → [Logging](#logging)
-- **Audit log** of who did what: logins, user administration and stock operations. → [Logging](#logging)
-- **Security event log**: failed logins, lockouts, blocked users trying to log in. → [Logging](#logging)
-- **Daily cleanup** of expired tokens, idempotency keys older than 24 hours and old failed-login records,
-  in the server or from cron (`python manage.py daily_cleanup`). → [Authentication](#authentication)
-- **Health check** that verifies the database (`/health/`).
-- **Versioned SQL migrations** (Flyway style) and a **re-runnable seed** with demo accounts and sample
-  history. → [Database](#database)
-- **Tests and CI**: 63 tests, including threaded concurrency tests, run by GitHub Actions on SQLite and
-  PostgreSQL with a coverage minimum, plus lint, a dependency vulnerability audit and Dependabot. → [Tests](#tests)
+- **Load and unload rules** keep stock correct. A location holds one pallet, A1 never stores a pallet, and a
+  pallet number or barcode can't be in stock twice; the database enforces these with constraints, not only
+  the code.
+- **Stale-map protection** stops a user unloading a different pallet from the one they saw. Unload sends the
+  pallet's id, and if the location now holds another pallet the API answers `409 PALLET_CHANGED`.
+- **User administration** lets the admin manage access. The admin can create users, change roles, reset
+  passwords, and block or unblock accounts; blocking is used instead of deleting, so history keeps the
+  user's name.
+- **Shuttle status** shows one shuttle's id, status and battery, read from the database.
+- **The auditor dashboard** shows occupancy now and over the last 7 days. Each day's value is the number of
+  pallets in stock at midnight, counted from load and unload times, so there is no separate history table;
+  today's value is the live count. → [DESIGN.md §6](https://github.com/jayeshC01/warehouse-ui/blob/main/DESIGN.md#6-historical-chart-what-a-daily-value-means)
+
+**Reliability**
+
+- **Idempotency keys** stop a double click, or a retry after a lost response, from running an operation twice.
+  The key is saved in the same transaction as the operation, so a second request with the same key waits for
+  the first and then gets the first one's stored response back (`Idempotent-Replayed: true`).
+- **Row locks** stop two simultaneous requests on the same pallet or user from both succeeding.
+  `SELECT … FOR UPDATE` makes the second request wait until the first commits, and it then sees the new state,
+  for example `409 LOCATION_EMPTY` after a double unload.
+- **Version checks on user changes** stop an admin overwriting a change they haven't seen. Each change sends
+  the `version` the admin's screen loaded, and if the user has changed since, the API answers
+  `409 USER_CHANGED`. → [DESIGN.md §8](https://github.com/jayeshC01/warehouse-ui/blob/main/DESIGN.md#8-failure-handling-and-concurrency)
+- **One error format** lets the UI show every failure the same way. A global handler turns every exception
+  into `{code, message, requestId}`, and internal details stay in the log.
+- **Request tracing** links an error the user saw to its log lines. Every request gets an ID, which is
+  returned in the `X-Request-Id` header and every error body and printed on every log line.
+  → [Tracing a failure](#tracing-a-failure)
+- **Access, audit and security logs** show what happened and who did it. There is one access line per
+  request, an audit line for each login and change (written only after it commits), and a warning for each
+  failed login or lockout. → [Logging](#logging)
+- **Daily cleanup** keeps tables small. It deletes expired tokens, idempotency keys older than 24 hours and old
+  failed-login records, either in the server or through `python manage.py daily_cleanup`.
+- **The health check** tells hosts and the evaluator when the API is ready. `/health/` queries the database
+  and answers `503` if it can't reach it.
+- **Versioned migrations and a re-runnable seed** give the same schema everywhere and make setup safe to
+  repeat. Hand-written SQL files run in order, and `seed_demo` creates or updates the demo accounts without
+  ever duplicating them. → [Database](#database)
+- **Tests and CI** catch regressions. 63 Django tests, including threaded concurrency tests, run on SQLite and
+  PostgreSQL in GitHub Actions, together with a coverage minimum, lint and a dependency audit. → [Tests](#tests)
 
 ## First-time local setup
 
-macOS / Linux shown; on Windows use `.venv\Scripts\activate` and set the variables in your shell.
+Needs Docker with Docker Compose.
 
-**1. Clone and create a virtual environment**
+**1. Clone**
 
 ```bash
 git clone https://github.com/jayeshC01/warehouse-api.git
 cd warehouse-api
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
 ```
 
 **2. Create your `.env`**
@@ -83,58 +100,28 @@ pip install -r requirements.txt
 cp .env.example .env
 ```
 
-Edit `.env` and give each demo account its own disposable password (12-128 characters, no spaces).
-One way to generate one: `python3 -c "import secrets; print(secrets.token_urlsafe(18))"`.
-Optionally set `SQLITE_PATH=./local.sqlite3` (default `./db.sqlite3`). `.env` is git-ignored; never commit it.
+Edit `.env` and give each demo account its own disposable password (12–128 characters, no spaces). One way to
+generate one: `python3 -c "import secrets; print(secrets.token_urlsafe(18))"`. `.env` is git-ignored; never
+commit it.
 
-**3. Load the variables, create the schema and seed**
-
-```bash
-set -a; source .env; set +a
-python manage.py migrate --noinput
-python manage.py seed_demo
-```
-
-`migrate` runs the versioned SQL files (tables, the 25 locations, the shuttle). `seed_demo` creates the
-three demo accounts from the `EVAL_*` variables and adds 21 sample pallets with 7 days of history.
-Both are safe to run again: nothing is duplicated and non-demo users and pallets are left alone.
-Re-running `seed_demo` restores a demo account's role and status; if its password changed, the account's
-existing sessions end. The three usernames must differ ignoring case and follow the username rule.
-
-**4. Start the server**
+**3. Start**
 
 ```bash
-python manage.py runserver 127.0.0.1:8000 --noreload
-```
-
-**5. Check it works**
-
-```bash
-curl http://127.0.0.1:8000/health/
-# {"status": "ok"}
-
-TOKEN=$(curl -s -X POST http://127.0.0.1:8000/api/auth/login/ -H "Content-Type: application/json" \
-  -d "{\"username\":\"$EVAL_ADMIN_USERNAME\",\"password\":\"$EVAL_ADMIN_PASSWORD\"}" | python3 -c "import sys,json;print(json.load(sys.stdin)['token'])")
-curl http://127.0.0.1:8000/api/locations/ -H "Authorization: Token $TOKEN"
-```
-
-**6. Run the tests**
-
-```bash
-python manage.py test
-```
-
-Every new terminal needs `source .venv/bin/activate` and `set -a; source .env; set +a` again.
-
-### Or with Docker
-
-```bash
-cp .env.example .env     # set the passwords as in step 2
 docker compose up --build
 ```
 
-This migrates, seeds and serves the API with gunicorn (2 workers) on http://localhost:8000, with the
-database in a Docker volume. Restarting repeats migrate and seed safely.
+This creates the schema (`migrate`), adds the three demo accounts and 21 sample pallets with 7 days of history
+(`seed_demo`), and serves the API with gunicorn on http://localhost:8000. The database is kept in a Docker
+volume. Restarting is safe: nothing is duplicated and non-demo data is left alone.
+
+**4. Check it works**
+
+```bash
+curl http://localhost:8000/health/
+# {"status": "ok"}
+```
+
+Then start the UI: [warehouse-ui README](https://github.com/jayeshC01/warehouse-ui#run-locally).
 
 ## Environment variables
 
@@ -172,156 +159,55 @@ database in a Docker volume. Restarting repeats migrate and seed safely.
   to `CORS_ALLOWED_ORIGINS`, enables HTTPS redirect (exempting `/` and `/health/`) and HSTS (1 hour), and
   sets `NUM_PROXIES = 1` so client IPs are read from one trusted reverse proxy.
 
-## Authentication
+## API endpoints
 
-- `POST /api/auth/login/` with `{"username", "password"}` returns `{"token", "expiresAt", "user"}`.
-- Send the token on every other request: `Authorization: Token <token>`. It expires after 1 hour.
-- `GET /api/auth/me/` returns the current user; `POST /api/auth/logout/` ends that login.
-- The token filter (`warehouse/security/token_authentication_filter.py`) resolves the token and puts the
-  user in `request.user`. Role and status are read from the database on every request, so a role change
-  or a block applies immediately, even to tokens issued earlier.
-- Tokens are random and only their SHA-256 hash is stored; passwords are hashed with PBKDF2.
-- Usernames are case-insensitive: `Ravi` and `ravi` are the same account.
-- After 3 failed attempts for a username from one IP, login for that username from that IP is locked
-  for 60 seconds (`429 LOGIN_LOCKED`). A successful login resets the count. Counts are kept in the
-  `login_attempts` table, recorded after the login transaction so a failed login can't roll them back.
-- Expired tokens are deleted by the daily cleanup (`python manage.py daily_cleanup` runs it on demand).
+Logged-in requests send `Authorization: Token <token>` (from login; valid 1 hour). `401` = not logged in or
+session ended; `403` = wrong role. Rules, validation and error codes: [DESIGN.md](https://github.com/jayeshC01/warehouse-ui/blob/main/DESIGN.md) §4–§8.
 
-## Role access
+### Public
 
-| | Admin | Auditor | Technician | Not logged in |
-|---|---|---|---|---|
-| Health check | ✓ | ✓ | ✓ | ✓ |
-| Login | ✓ | ✓ | ✓ | ✓ |
-| Map, pallet details, shuttle, own profile, logout | ✓ | ✓ | ✓ | 401 |
-| Load, unload | ✓ | 403 | ✓ | 401 |
-| Dashboard, pallet list | ✓ | ✓ | 403 | 401 |
-| User administration | ✓ | 403 | 403 | 401 |
-
-Enforced by `HasRole` (`warehouse/security/role_permission.py`) from each endpoint's `allowed_roles`.
-`401` means not logged in or session ended; `403` means logged in without the right role.
-
-## User administration (admin only)
-
-| Method | Path | Body | Result |
-|---|---|---|---|
-| GET | `/api/users/?page=0&size=20` | | Page of users: `{content, page, size, totalElements, totalPages, first, last}` |
-| POST | `/api/users/` | `{username, password, role}` | 201, the new user |
-| PATCH | `/api/users/{id}/role/` | `{role, version}` | The updated user |
-| PUT | `/api/users/{id}/password/` | `{password, version}` | 204 |
-| POST | `/api/users/{id}/block/` | `{version}` | The blocked user |
-| POST | `/api/users/{id}/unblock/` | `{version}` | The re-enabled user |
-
-Every user in a response carries a `version`. Each change sends the version the admin saw; if another
-admin (or another tab) changed the user in the meantime, the change is refused with `409 USER_CHANGED`
-instead of silently overwriting theirs. See [Data integrity and concurrency](#data-integrity-and-concurrency).
-
-- Roles that can be assigned: `AUDITOR`, `TECHNICIAN`. Admin accounts come from `seed_demo` and cannot be
-  changed through the API, so an admin cannot lock themselves out.
-- Blocking or resetting a password logs the user out of every session.
-- Access is removed by blocking rather than deleting, so the user's name stays on the records they created.
-- Usernames: 3-150 characters, letters, digits, `.`, `_`, `-`, unique ignoring case. Passwords: 12-128
-  characters, no spaces; a rejected password gets a message naming the rule it broke.
-
-## Warehouse
-
-The floor is a 5x5 grid, A1 to E5. A1 is the transfer point; the other 24 locations hold one pallet each.
-
-| Method | Path | Roles | Body / result |
-|---|---|---|---|
-| GET | `/api/locations/` | All | All 25 locations in row order, each with its pallet or `null` |
-| GET | `/api/locations/{code}/` | All | One location and its pallet |
-| POST | `/api/locations/{code}/load/` | Technician, Admin | `{palletNumber, barcode, productName, quantity}` |
-| POST | `/api/locations/{code}/unload/` | Technician, Admin | `{palletId}` of the pallet the user saw |
-| GET | `/api/shuttle/` | All | `{id, status, batteryPercent}` |
-
-- Loading into an occupied location gives `409 LOCATION_OCCUPIED`; unloading an empty one `409 LOCATION_EMPTY`.
-  A1 can't be loaded or unloaded (`409 NOT_A_STORAGE_LOCATION`).
-- Pallet number and barcode are stored in upper case and must be unique among pallets in stock
-  (`409 PALLET_ALREADY_IN_STOCK`); a pallet can come back after it has been unloaded.
-- Unload sends the id of the pallet shown on the map. If another session has since replaced that pallet,
-  the unload is refused with `409 PALLET_CHANGED` instead of removing a different pallet.
-- Unloaded pallets are kept with status `UNLOADED`, when and by whom; this is the occupancy history.
-- One pallet per location and unique pallet number/barcode in stock are enforced by partial unique
-  indexes, so two simultaneous loads can't both succeed. Every write runs in a transaction.
-
-## Data integrity and concurrency
-
-Several people can use the system at once (two technicians, several tabs), so every write is designed to
-stay correct when requests arrive together:
-
-- **Transactions**: each service method that writes runs in one database transaction
-  (`@transaction.atomic`, like Spring's `@Transactional`): it commits only if the whole operation succeeds
-  and rolls back on any exception. For example blocking a user and ending their sessions happen together
-  or not at all.
-- **Database constraints as the final guard**: partial unique indexes allow only one in-stock pallet per
-  location and unique pallet numbers/barcodes in stock; a `LOWER(username)` unique index makes usernames
-  unique ignoring case; check constraints reject bad values. Two simultaneous loads into one cell: one
-  succeeds, the other gets `409 LOCATION_OCCUPIED`.
-- **Pessimistic locking (row locks)**: unload locks the pallet row, so two simultaneous unloads can't both
-  succeed. User changes and login lock the user row (`SELECT ... FOR UPDATE`), so changes to one user run
-  one at a time and a password reset can't be beaten by a login already in progress.
-- **Optimistic locking (version)**: `users.version` goes up by one on every change. Role change, password
-  reset, block and unblock must send the version the admin saw. Two admins changing the same user from the
-  same screen state: the first succeeds, the second gets `409 USER_CHANGED` ("changed by someone else,
-  refresh"), so no one's change is silently overwritten. The same applies when both try the same
-  operation: it is applied once. The row lock makes the version check and the write atomic.
-- **Stale screens**: unload carries the id of the pallet the user saw; if it has changed, `409 PALLET_CHANGED`.
-- Verified with simultaneous requests on SQLite and PostgreSQL.
-
-## Idempotency
-
-A double-click or a network retry can send the same request twice, and when the first response is lost
-the client can't tell whether it worked. The operations that create or remove something accept an
-`Idempotency-Key` header (1-100 letters, digits, `-`, `_`; the UI sends a new UUID per user action):
-
-| Endpoint | Without a key, a duplicate gets | With the same key, a duplicate gets |
+| Method | Path | Purpose |
 |---|---|---|
-| `POST /api/locations/{code}/load/` | `409 LOCATION_OCCUPIED` | the original `201` response |
-| `POST /api/locations/{code}/unload/` | `409 LOCATION_EMPTY` | the original `200` response |
-| `POST /api/users/` | `409 USERNAME_TAKEN` | the original `201` response |
+| GET | `/health/` | Ready check; `503` if the database is unreachable |
+| POST | `/api/auth/login/` | `{username, password}` → `{token, expiresAt, user}` |
 
-Either way the operation never runs twice; the key makes the retry report success correctly.
+### Any logged-in user
 
-- Keys are per user and stored in `idempotency_keys` with a hash of method, path and body. A replayed
-  response has the header `Idempotent-Replayed: true`.
-- The same key with a different request gets `422 IDEMPOTENCY_KEY_REUSED`.
-- The key row is written in the same transaction as the operation. Two identical requests at the same
-  moment: the second waits on the unique `(user_id, idempotency_key)` index and then replays the first
-  one's response (verified on SQLite and PostgreSQL).
-- Only successful responses are remembered: if the operation fails, the key is rolled back with it, so a
-  later retry with the same key runs again.
-- Keys are kept for 24 hours and then deleted by the daily job.
-- Changing a role, blocking, unblocking and resetting a password are protected by `version` instead: the
-  first request advances `users.version` and any duplicate retry with the same `version` is refused with
-  `409 USER_CHANGED`, so the update is applied only once without needing an `Idempotency-Key`.
-
-## Auditor dashboard (auditor and admin)
-
-| Method | Path | Returns |
+| Method | Path | Purpose |
 |---|---|---|
-| GET | `/api/dashboard/` | `{capacity, occupied, free, occupancyPercent, history, recentActivity}` |
-| GET | `/api/pallets/?status=IN_STOCK&search=rice&page=0&size=20` | Page of pallets, newest first; filter by status, search number/barcode/product |
+| GET | `/api/auth/me/` | Current user |
+| POST | `/api/auth/logout/` | End this login |
+| GET | `/api/locations/` | All 25 locations with their pallets |
+| GET | `/api/locations/{code}/` | One location and its pallet |
+| GET | `/api/shuttle/` | `{id, status, batteryPercent}` |
 
-- `history` has 7 days ending today. A day's `occupied` is the number of pallets in stock at the end of
-  that day in warehouse time (`TIME_ZONE`, Asia/Kolkata); today's value is the live count, so the chart
-  always ends at the current state. `free` is capacity minus occupied.
-- History is derived from pallet load/unload times, not stored separately, so it can't drift from the
-  current state. The sample pallets are anchored to the day `seed_demo` runs and give 5, 8, 11, 8, 10, 12, 9.
-- `recentActivity` is the last 10 loads and unloads with time and user.
+### Technician and admin
 
-## Errors
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/api/locations/{code}/load/` | `{palletNumber, barcode, productName, quantity}`; accepts `Idempotency-Key` |
+| POST | `/api/locations/{code}/unload/` | `{palletId}` of the pallet the user saw; accepts `Idempotency-Key` |
 
-Every error has the same body, built by the global handler in `warehouse/resources/error_handler.py`:
+### Auditor and admin
 
-```json
-{"code": "LOCATION_OCCUPIED", "message": "That location already holds a pallet. Choose a free location.",
- "requestId": "6f2d6a31-..."}
-```
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/api/dashboard/` | Counts, 7-day `history`, last 10 loads/unloads |
+| GET | `/api/pallets/?status=&search=&page=&size=` | Pallet history, newest first |
 
-`code` is a stable value for clients and the HTTP status carries the status. Rate limits answer
-`429 LOGIN_LOCKED` (failed logins) or `429 RATE_LIMITED` (too many requests), both with `Retry-After`. Unexpected errors return
-`500 SERVER_ERROR` with a generic message; the details go only to the log.
+### Admin
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/api/users/?page=&size=` | Users, by name |
+| POST | `/api/users/` | `{username, password, role}`; accepts `Idempotency-Key` |
+| PATCH | `/api/users/{id}/role/` | `{role, version}` |
+| PUT | `/api/users/{id}/password/` | `{password, version}`; ends the user's sessions |
+| POST | `/api/users/{id}/block/` | `{version}`; ends the user's sessions |
+| POST | `/api/users/{id}/unblock/` | `{version}` |
+
+Every error has the body `{code, message, requestId}`, e.g.
+`{"code": "LOCATION_OCCUPIED", "message": "That location already holds a pallet. Choose a free location.", "requestId": "6f2d…"}`.
 
 ## Logging
 
@@ -358,28 +244,50 @@ Example of one technician session:
 Never logged: passwords, tokens, request bodies. Usernames are logged quoted (`%r`), so a username with a
 line break can't fake an extra log line.
 
-Useful filters: `grep warehouse.audit` for the audit trail, `grep <request id>` for everything about one
-request, `grep "Failed login"` for password guessing. Logging is configured in `LOGGING` in
-`config/settings.py`; during tests it is silenced below ERROR.
+### Tracing a failure
+
+The request ID links what the user saw to the log:
+
+1. The UI shows the API's message and, under it, **"Reference: <request id>"** (the `requestId` of the
+   error body; also in the `X-Request-Id` response header).
+2. `grep <request id>` on the log returns every line of that request: the error handler line (status, error
+   code, message), any audit or security line, and the access line (method, path, status, duration).
+3. For a `500`, the error handler line is followed by the stack trace; the client only got the generic
+   message and the reference.
+
+Example: a stale-map unload (`Reference: 3f2a…` in the UI):
+
+```
+WARNING [3f2a...] warehouse.resources.error_handler - 409 PALLET_CHANGED: The pallet at that location has changed. Refresh the map and try again.
+WARNING [3f2a...] warehouse.config.request_logging_filter - POST /api/locations/B2/unload/ -> 409 (5 ms)
+```
+
+| To find | Filter |
+|---|---|
+| Everything about one request | its request ID |
+| Who did what (logins, logouts, loads, unloads, user changes) | `warehouse.audit` |
+| Password guessing | `Failed login`; lockouts: `now locked` |
+| Blocked users trying to log in | `Blocked user` |
+| Rate-limited or locked requests | `429` (`RATE_LIMITED`, `LOGIN_LOCKED`) |
+| Conflicts | `409` (and the code, e.g. `LOCATION_OCCUPIED`, `USER_CHANGED`) |
+| Retries answered from the stored response | `Replayed the response`; key misuse: `reused for a different request` |
+| Server or database errors | ` ERROR ` (`Unhandled exception`, `Database error`) |
+| Daily cleanup | `warehouse.config.scheduler` |
+
+Logging is configured in `LOGGING` in `config/settings.py`; during tests it is silenced below ERROR.
 
 ## HTTP hardening
 
-- API responses are sent with `Cache-Control: no-store` (they carry tokens and stock data).
-- Request bodies over 64 KB are refused with `413 PAYLOAD_TOO_LARGE` before they are read. A chunked body
-  (no `Content-Length`) can't be measured up front, so it is refused with `411 LENGTH_REQUIRED`.
-- `page` is capped at 100,000 so a huge value gives `400`, not a database error.
-- Request rate limits (DRF throttling): 120/min per client IP for requests without a login, 100/min per
-  user after login, set by `THROTTLE_ANON_RATE` / `THROTTLE_USER_RATE`. Over the limit: `429 RATE_LIMITED`
-  with `Retry-After`. Counts are kept in Django's database cache (`cache_entries`), so they hold across
-  workers. The limits are well above normal use (the UI polls the map every few seconds) and stop runaway
-  clients and floods; the health check isn't limited. The per-IP limit is deliberately higher than the
-  per-user one: password guessing is already stopped by the per-username lockout, and many people (or an
-  automated test suite) can sign in from one IP.
-- Only JSON is accepted and returned. CORS allows only the configured UI origins, the headers
-  `Authorization`, `Content-Type`, `Idempotency-Key`, `X-Request-Id`, and lets the UI read
-  `X-Request-Id`, `Retry-After` and `Idempotent-Replayed`.
-- Hosted (`DJANGO_ENV=production`): HTTPS redirect and HSTS, except `/` and `/health/` so platform
-  health checks over internal HTTP get a 200; the client IP is read from one trusted proxy only.
+- `Cache-Control: no-store` on every response (they carry tokens and stock data).
+- Bodies over 64 KB → `413 PAYLOAD_TOO_LARGE`; a chunked body without `Content-Length` → `411 LENGTH_REQUIRED`.
+- `page` is capped at 100,000, so a huge value gives `400`, not a database error.
+- Rate limits are set by `THROTTLE_ANON_RATE` (default 120/min per IP) and `THROTTLE_USER_RATE` (100/min per
+  user); the health check isn't limited. The per-IP limit is higher because many people, or the test suite,
+  sign in from one IP, and password guessing is already stopped by the lockout.
+- CORS allows only the configured UI origins and the headers `Authorization`, `Content-Type`,
+  `Idempotency-Key`, `X-Request-Id`; the UI may read `X-Request-Id`, `Retry-After`, `Idempotent-Replayed`.
+- Hosted (`DJANGO_ENV=production`): HTTPS redirect and HSTS, except `/` and `/health/`; the client IP is read
+  from one trusted proxy only.
 
 ## Database
 
@@ -486,3 +394,47 @@ Docker base image. The same checks locally:
 pip install -r requirements-dev.txt
 ruff check . && pip-audit -r requirements-prod.txt && coverage run manage.py test && coverage report
 ```
+
+### Recorded results
+
+- Date: 1 December 2026; SQLite; `python manage.py test`.
+- Result: **63 tests, all passed** (`Ran 63 tests … OK`), exit code 0.
+- CI runs the same tests on SQLite and PostgreSQL 17 on every push.
+
+## Known limitations
+
+### Deployment
+
+- **Cold start**: the free Render instance sleeps after about 15 minutes idle; the first request then
+  takes 30–60 seconds.
+- **Free-tier limits**: Render 750 instance hours a month; Neon 0.5 GB storage and pauses when idle
+  (about 1 second to wake).
+- **Availability**: kept online for 14 days after the deadline as far as the free plans allow; no paid
+  upgrades.
+- **Start-up work**: `start.sh` runs `migrate` and `seed_demo` on every start (both safe to repeat), and the
+  daily cleanup runs at start-up because the free host sleeps.
+
+### Application
+
+- **Exactly one admin**, created from `EVAL_ADMIN_*`; admins can't be created or changed through the API.
+- **Lockout is per username + IP**; guessing one account's password from many IPs is slowed only by the
+  per-IP rate limit.
+- **Fixed 1-hour sessions**, no idle timeout or refresh.
+- **No password blocklist**; only length and no-whitespace rules.
+- **Rate-limit and lockout counts live in the database**, not Redis; fine at this scale.
+- **The users list** is sorted by name with no search.
+
+## Attribution and pre-existing work
+
+- **Libraries**: Django, Django REST Framework, django-cors-headers, dj-database-url; hosted only:
+  psycopg and gunicorn. All open source, used as pip dependencies without modification.
+- **Structure**: layered like my own earlier Spring project (model / security / services / resources); no
+  code was copied from it.
+- **AI assistance**: Claude Code was used throughout; see
+  [AI_USAGE.md](https://github.com/jayeshC01/warehouse-ui/blob/main/AI_USAGE.md) in the UI repository.
+- All application code, tests and documentation in this repository were written for this assessment.
+
+## Documentation
+
+- Design and decisions: [DESIGN.md](https://github.com/jayeshC01/warehouse-ui/blob/main/DESIGN.md)
+- UI, Playwright tests and full local setup: [warehouse-ui README](https://github.com/jayeshC01/warehouse-ui#readme)
