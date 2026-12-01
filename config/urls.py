@@ -1,6 +1,7 @@
 from django.urls import path
 
 from warehouse.resources.auth_resource import LoginResource, LogoutResource, MeResource
+from warehouse.resources.dashboard_resource import DashboardResource, PalletsResource
 from warehouse.resources.health_resource import health
 from warehouse.resources.user_resource import (
     UserBlockResource,
@@ -33,6 +34,8 @@ urlpatterns = [
     path("api/locations/<str:code>/load/", LoadResource.as_view()),
     path("api/locations/<str:code>/unload/", UnloadResource.as_view()),
     path("api/shuttle/", ShuttleResource.as_view()),
+    path("api/dashboard/", DashboardResource.as_view()),
+    path("api/pallets/", PalletsResource.as_view()),
 ]
 
 handler404 = "warehouse.resources.error_handler.not_found"

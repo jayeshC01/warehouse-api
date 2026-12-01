@@ -1,5 +1,8 @@
 from rest_framework import serializers
 
+from warehouse.model.constants.warehouse_constants import PalletStatus
+from warehouse.model.request.page_request import PageRequest
+
 
 class LoadPalletRequest(serializers.Serializer):
     palletNumber = serializers.RegexField(
@@ -24,3 +27,8 @@ class LoadPalletRequest(serializers.Serializer):
 class UnloadPalletRequest(serializers.Serializer):
     # The pallet the user saw on the map, so a stale screen can't unload a different pallet
     palletId = serializers.CharField(max_length=36)
+
+
+class PalletSearchRequest(PageRequest):
+    status = serializers.ChoiceField(choices=PalletStatus.choices, required=False)
+    search = serializers.CharField(max_length=100, required=False, allow_blank=True)

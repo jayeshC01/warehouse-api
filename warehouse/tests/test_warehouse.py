@@ -120,5 +120,9 @@ class WarehouseTest(AuthTestCase):
         with mock.patch.dict(os.environ, env):
             call_command("seed_demo", stdout=StringIO())
             call_command("seed_demo", stdout=StringIO())
-        self.assertEqual(Pallet.objects.count(), 14)
+        self.assertEqual(Pallet.objects.count(), 21)
         self.assertEqual(Pallet.objects.filter(status="IN_STOCK").count(), 9)
+
+        self.use_token_of(self.auditor)
+        history = self.client.get("/api/dashboard/").json()["history"]
+        self.assertEqual([day["occupied"] for day in history], [5, 8, 11, 8, 10, 12, 9])

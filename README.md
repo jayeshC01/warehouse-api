@@ -59,8 +59,8 @@ Set `SQLITE_PATH` to choose the SQLite file (default `./db.sqlite3`). See `.env.
 ## Warehouse
 
 The floor is a 5x5 grid, A1 to E5. A1 is the transfer point; the other 24 locations hold one pallet each.
-The 25 locations and the shuttle are inserted by the SQL migrations; `seed_demo` adds 14 sample pallets
-(9 in stock, 5 unloaded) spread over the past 7 days, once.
+The 25 locations and the shuttle are inserted by the SQL migrations; `seed_demo` adds 21 sample pallets
+(9 in stock, 12 unloaded) spread over the past 7 days, once.
 
 | Method | Path | Roles | Body |
 |---|---|---|---|
@@ -80,6 +80,20 @@ Rules:
 - Unloaded pallets are kept with status `UNLOADED`, when and by whom; this is the occupancy history.
 - One pallet per location, and unique pallet number/barcode in stock, are enforced by partial unique
   indexes, so two simultaneous loads can't both succeed.
+
+## Auditor dashboard (auditor and admin)
+
+| Method | Path | Returns |
+|---|---|---|
+| GET | `/api/dashboard/` | `{capacity, occupied, free, occupancyPercent, history, recentActivity}` |
+| GET | `/api/pallets/?status=IN_STOCK&search=rice&page=0&size=20` | Page of pallets, newest first; filter by status, search number/barcode/product |
+
+- `history` has 7 days ending today. A day's `occupied` is the number of pallets in stock at the end of
+  that day in warehouse time (`TIME_ZONE`, Asia/Kolkata); today's value is the live count, so the chart
+  always ends at the current state. `free` is capacity minus occupied.
+- History is derived from pallet load/unload times, not stored separately, so it can't drift from the
+  current state. The sample pallets are anchored to the day `seed_demo` runs and give 5, 8, 11, 8, 10, 12, 9.
+- `recentActivity` is the last 10 loads and unloads with time and user.
 
 ## Errors
 
