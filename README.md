@@ -7,6 +7,14 @@ auditor dashboard with 7-day occupancy history.
 - Supported Python: 3.11 to 3.14 (CI runs 3.13).
 - Local and evaluation database: SQLite, no database server needed. Hosted: PostgreSQL.
 
+## Deployed version
+
+- **API**: https://warehouse-api-lst6.onrender.com (health check: [`/health/`](https://warehouse-api-lst6.onrender.com/health/))
+- **UI**: https://warehouse-ui.jayesh01-edu.workers.dev/login ([warehouse-ui](https://github.com/jayeshC01/warehouse-ui))
+- **Hosting**: Render free web service (this Dockerfile, started with `./start.sh`), PostgreSQL on Neon (free).
+- **Demo usernames**: `demo_admin`, `demo_auditor`, `demo_technician`; passwords are submitted separately.
+- **Cold start**: the free instance sleeps after about 15 minutes idle; the first request then takes 30–60 s.
+
 ## Features
 
 **Access and security**
@@ -153,7 +161,8 @@ database in a Docker volume. Restarting repeats migrate and seed safely.
 - **Production image**: the `Dockerfile` installs `requirements-prod.txt` (PostgreSQL driver, gunicorn),
   runs as an unprivileged user and starts gunicorn on `$PORT` with `$WEB_CONCURRENCY` workers.
 - **Release step**: run `python manage.py migrate` (and `seed_demo` for the demo accounts) once per deploy,
-  before new instances start; the image doesn't migrate on start-up.
+  before new instances start; the image's default command doesn't migrate. Free hosts without a release
+  step use `./start.sh` as the start command, which migrates, seeds and then starts gunicorn.
 - **Several workers or instances are safe**: login lockout counts are in the database (`login_attempts`),
   so every process sees the same count and it survives restarts. The daily cleanup is idempotent; on a
   host with cron, set `IN_PROCESS_SCHEDULER=false` and schedule `python manage.py daily_cleanup` daily.
