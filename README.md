@@ -46,9 +46,10 @@ auditor dashboard with 7-day occupancy history.
   the code.
 - **Stale-map protection** stops a user unloading a different pallet from the one they saw. Unload sends the
   pallet's id, and if the location now holds another pallet the API answers `409 PALLET_CHANGED`.
-- **User administration** lets the admin manage access. The admin can create users, change roles, reset
-  passwords, and block or unblock accounts; blocking is used instead of deleting, so history keeps the
-  user's name.
+- **User administration** lets admins manage access. An admin can create auditor, technician or admin
+  accounts, change roles, reset passwords, and block or unblock accounts; blocking is used instead of deleting,
+  so history keeps the user's name. Admin accounts can't be changed or blocked, so admins can't lock each other
+  out, and a role change only moves between auditor and technician.
 - **Shuttle status** shows one shuttle's id, status and battery, read from the database.
 - **The auditor dashboard** shows occupancy now and over the last 7 days. Each day's value is the number of
   pallets in stock at midnight, counted from load and unload times, so there is no separate history table;
@@ -58,13 +59,16 @@ auditor dashboard with 7-day occupancy history.
 
 - **Idempotency keys** stop a double click, or a retry after a lost response, from running an operation twice.
   The key is saved in the same transaction as the operation, so a second request with the same key waits for
-  the first and then gets the first one's stored response back (`Idempotent-Replayed: true`).
+  the first and then gets the first one's stored response back (`Idempotent-Replayed: true`). Requests are
+  compared by a hash of the method, path and parsed body with sorted keys, so the same fields in another
+  order count as the same request; the same key with different data gets `422 IDEMPOTENCY_KEY_REUSED`.
 - **Row locks** stop two simultaneous requests on the same pallet or user from both succeeding.
   `SELECT … FOR UPDATE` makes the second request wait until the first commits, and it then sees the new state,
   for example `409 LOCATION_EMPTY` after a double unload.
-- **Version checks on user changes** stop an admin overwriting a change they haven't seen. Each change sends
-  the `version` the admin's screen loaded, and if the user has changed since, the API answers
-  `409 USER_CHANGED`. → [DESIGN.md §8](https://github.com/jayeshC01/warehouse-ui/blob/main/DESIGN.md#8-failure-handling-and-concurrency)
+- **Version checks on user changes** make sure that when two admins change the same user at once, one succeeds
+  and the other safely fails. Each change sends the `version` its screen loaded; the row lock makes the second
+  request wait until the first commits, and because the first raised the version, the second gets
+  `409 USER_CHANGED` instead of overwriting it. → [DESIGN.md §8](https://github.com/jayeshC01/warehouse-ui/blob/main/DESIGN.md#8-failure-handling-and-concurrency)
 - **One error format** lets the UI show every failure the same way. A global handler turns every exception
   into `{code, message, requestId}`, and internal details stay in the log.
 - **Request tracing** links an error the user saw to its log lines. Every request gets an ID, which is
@@ -80,7 +84,7 @@ auditor dashboard with 7-day occupancy history.
 - **Versioned migrations and a re-runnable seed** give the same schema everywhere and make setup safe to
   repeat. Hand-written SQL files run in order, and `seed_demo` creates or updates the demo accounts without
   ever duplicating them. → [Database](#database)
-- **Tests and CI** catch regressions. 63 Django tests, including threaded concurrency tests, run on SQLite and
+- **Tests and CI** catch regressions. 66 Django tests, including threaded concurrency tests, run on SQLite and
   PostgreSQL in GitHub Actions, together with a coverage minimum, lint and a dependency audit. → [Tests](#tests)
 
 ## First-time local setup
@@ -200,7 +204,7 @@ session ended; `403` = wrong role. Rules, validation and error codes: [DESIGN.md
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/api/users/?page=&size=` | Users, by name |
-| POST | `/api/users/` | `{username, password, role}`; accepts `Idempotency-Key` |
+| POST | `/api/users/` | `{username, password, role}` (role `ADMIN`, `AUDITOR` or `TECHNICIAN`); accepts `Idempotency-Key` |
 | PATCH | `/api/users/{id}/role/` | `{role, version}` |
 | PUT | `/api/users/{id}/password/` | `{password, version}`; ends the user's sessions |
 | POST | `/api/users/{id}/block/` | `{version}`; ends the user's sessions |
@@ -368,12 +372,12 @@ response class → JSON. Any exception on the way ends in the global error handl
 python manage.py test
 ```
 
-63 tests covering login and lockout, request rate limits, roles on every route, user administration,
+66 tests covering login and lockout, request rate limits, roles on every route, user administration,
 version checks on every user change, load/unload rules, stale-map unloads, idempotent retries, the
 dashboard history, seeding and the HTTP filters.
 
 `test_concurrency` starts requests at the same moment on separate threads and database connections
-(`TransactionTestCase` with a `threading.Barrier`): two admins changing one user, three wrong passwords
+(`TransactionTestCase` with a `threading.Barrier`): two admin sessions changing one user, three wrong passwords
 counted together, `ravi` / `RAVI` created together, two loads into one cell, a double-clicked load with
 one idempotency key, two unloads of one pallet, and a login racing a password reset. On SQLite the test database is a file
 (`test_db.sqlite3`, removed afterwards) so threads get real locking.
@@ -398,7 +402,7 @@ ruff check . && pip-audit -r requirements-prod.txt && coverage run manage.py tes
 ### Recorded results
 
 - Date: 1 December 2026; SQLite; `python manage.py test`.
-- Result: **63 tests, all passed** (`Ran 63 tests … OK`), exit code 0.
+- Result: **66 tests, all passed** (`Ran 66 tests … OK`), exit code 0.
 - CI runs the same tests on SQLite and PostgreSQL 17 on every push.
 
 ## Known limitations
@@ -416,7 +420,8 @@ ruff check . && pip-audit -r requirements-prod.txt && coverage run manage.py tes
 
 ### Application
 
-- **Exactly one admin**, created from `EVAL_ADMIN_*`; admins can't be created or changed through the API.
+- **Admin accounts can't be changed or blocked once created**, so a mistaken admin account stays until it is
+  removed in the database.
 - **Lockout is per username + IP**; guessing one account's password from many IPs is slowed only by the
   per-IP rate limit.
 - **Fixed 1-hour sessions**, no idle timeout or refresh.
@@ -428,8 +433,6 @@ ruff check . && pip-audit -r requirements-prod.txt && coverage run manage.py tes
 
 - **Libraries**: Django, Django REST Framework, django-cors-headers, dj-database-url; hosted only:
   psycopg and gunicorn. All open source, used as pip dependencies without modification.
-- **Structure**: layered like my own earlier Spring project (model / security / services / resources); no
-  code was copied from it.
 - **AI assistance**: Claude Code was used throughout; see
   [AI_USAGE.md](https://github.com/jayeshC01/warehouse-ui/blob/main/AI_USAGE.md) in the UI repository.
 - All application code, tests and documentation in this repository were written for this assessment.

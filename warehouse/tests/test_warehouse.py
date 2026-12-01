@@ -143,6 +143,19 @@ class WarehouseTest(AuthTestCase):
         retry = self.client.post("/api/locations/B2/unload/", body, format="json", HTTP_IDEMPOTENCY_KEY="unload-1")
         self.assertEqual((retry.status_code, retry.json()), (200, unloaded.json()))
 
+    def test_retry_with_the_same_fields_in_another_order_is_the_same_request(self):
+        self.use_token_of(self.technician)
+        first = self.client.post("/api/locations/B2/load/", PALLET, format="json", HTTP_IDEMPOTENCY_KEY="load-2")
+        reordered = (
+            '{"quantity": 40, "productName": "Rice 25 kg",\n'
+            ' "barcode": "8900000000001", "palletNumber": "P-100"}'
+        )
+        retry = self.client.post(
+            "/api/locations/B2/load/", reordered, content_type="application/json", HTTP_IDEMPOTENCY_KEY="load-2"
+        )
+        self.assertEqual((retry.status_code, retry.json()), (201, first.json()))
+        self.assertEqual(retry["Idempotent-Replayed"], "true")
+
     def test_idempotency_key_reused_for_a_different_request_is_refused(self):
         self.use_token_of(self.technician)
         self.client.post("/api/locations/B2/load/", PALLET, format="json", HTTP_IDEMPOTENCY_KEY="key-1")

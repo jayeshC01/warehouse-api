@@ -23,6 +23,37 @@ class UserAdminTest(AuthTestCase):
         self.assertEqual((response.json()["role"], response.json()["status"]), ("TECHNICIAN", "ACTIVE"))
         self.assertEqual(self.login("tech2", NEW_PASSWORD).status_code, 200)
 
+    def test_admin_creates_another_admin_who_is_protected_from_changes(self):
+        response = self.client.post(
+            "/api/users/", {"username": "admin2", "password": PASSWORD, "role": "ADMIN"}, format="json"
+        )
+        self.assertEqual((response.status_code, response.json()["role"]), (201, "ADMIN"))
+        second_admin = User.objects.get(username="admin2")
+
+        self.use_token_of(second_admin)
+        self.assertEqual(self.client.get("/api/users/").status_code, 200)
+        # Neither admin can block or demote the other
+        block = self.client.post(f"/api/users/{self.admin.id}/block/", {"version": 0}, format="json")
+        self.assertEqual(block.json()["code"], "ADMIN_ACCOUNT_PROTECTED")
+        promote = self.client.patch(f"/api/users/{self.technician.id}/role/", {"role": "ADMIN", "version": 0},
+                                    format="json")
+        self.assertEqual(promote.status_code, 400)
+
+    def test_two_admins_changing_the_same_user_cannot_overwrite_each_other(self):
+        self.client.post("/api/users/", {"username": "admin2", "password": PASSWORD, "role": "ADMIN"},
+                         format="json")
+        version = self.version(self.technician)
+
+        first = self.client.post(f"/api/users/{self.technician.id}/block/", {"version": version}, format="json")
+        self.use_token_of(User.objects.get(username="admin2"))
+        second = self.client.patch(f"/api/users/{self.technician.id}/role/", {"role": "AUDITOR", "version": version},
+                                   format="json")
+
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual((second.status_code, second.json()["code"]), (409, "USER_CHANGED"))
+        self.technician.refresh_from_db()
+        self.assertEqual((self.technician.role, self.technician.status), ("TECHNICIAN", "BLOCKED"))
+
     def test_user_list_is_paginated(self):
         for i in range(5):
             self.client.post("/api/users/", {"username": f"worker{i}", "password": NEW_PASSWORD, "role": "AUDITOR"},
@@ -65,7 +96,6 @@ class UserAdminTest(AuthTestCase):
         )
         for body in [
             {"username": "new1", "password": "short", "role": "AUDITOR"},
-            {"username": "new1", "password": NEW_PASSWORD, "role": "ADMIN"},
             {"username": "a b", "password": NEW_PASSWORD, "role": "AUDITOR"},
         ]:
             with self.subTest(body=body):
