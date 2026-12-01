@@ -75,7 +75,19 @@ REST_FRAMEWORK = {
     # Proxies in front of the app; without this the client IP would be read from a client-sent X-Forwarded-For
     "NUM_PROXIES": 1 if IS_PRODUCTION else 0,
     "EXCEPTION_HANDLER": "warehouse.resources.error_handler.handle_api_exception",
+    # Limits per client IP before login and per user after; stops runaway clients and request floods
+    "DEFAULT_THROTTLE_CLASSES": [
+        "rest_framework.throttling.AnonRateThrottle",
+        "rest_framework.throttling.UserRateThrottle",
+    ],
+    "DEFAULT_THROTTLE_RATES": {
+        "anon": os.environ.get("THROTTLE_ANON_RATE", "30/min"),
+        "user": os.environ.get("THROTTLE_USER_RATE", "100/min"),
+    },
 }
+
+# Shared by all server processes, so throttle counts hold with several workers (table from V4)
+CACHES = {"default": {"BACKEND": "django.core.cache.backends.db.DatabaseCache", "LOCATION": "cache_entries"}}
 
 # CORS
 CORS_ALLOWED_ORIGINS = env_list("CORS_ALLOWED_ORIGINS")

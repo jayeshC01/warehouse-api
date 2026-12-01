@@ -53,7 +53,9 @@ class UnloadResource(StockOperationResource):
         body = UnloadPalletRequest(data=request.data)
         body.is_valid(raise_exception=True)
         pallet = warehouse_service.unload(code, body.validated_data["palletId"], request.user)
-        audit_log.record("%s unloaded pallet %s from %s", request.user.username, pallet.palletNumber, pallet.locationCode)
+        audit_log.record(
+            "%s unloaded pallet %s from %s", request.user.username, pallet.palletNumber, pallet.locationCode
+        )
         return Response(asdict(pallet))
 
 

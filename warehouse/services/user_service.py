@@ -26,7 +26,7 @@ def create_user(username: str, password: str, role: str) -> UserResponse:
                 status=AccountStatus.ACTIVE,
             )
     except IntegrityError:
-        raise UsernameTakenException()
+        raise UsernameTakenException() from None
     return UserResponse.from_user(user)
 
 

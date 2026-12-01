@@ -54,7 +54,8 @@ class WarehouseTest(AuthTestCase):
             ("occupied location", "B2", other, 409, "LOCATION_OCCUPIED"),
             ("transfer point", "A1", other, 409, "NOT_A_STORAGE_LOCATION"),
             ("unknown location", "F9", other, 404, "LOCATION_NOT_FOUND"),
-            ("pallet number in stock, any case", "C3", {**other, "palletNumber": "p-100"}, 409, "PALLET_ALREADY_IN_STOCK"),
+            ("pallet number in stock, any case", "C3", {**other, "palletNumber": "p-100"}, 409,
+             "PALLET_ALREADY_IN_STOCK"),
             ("barcode in stock", "C3", {**other, "barcode": PALLET["barcode"]}, 409, "PALLET_ALREADY_IN_STOCK"),
         ]
         for name, code, overrides, status, error_code in cases:
@@ -109,7 +110,9 @@ class WarehouseTest(AuthTestCase):
     def test_every_role_can_view_the_shuttle(self):
         for user in (self.admin, self.auditor, self.technician):
             self.use_token_of(user)
-            self.assertEqual(self.client.get("/api/shuttle/").json(), {"id": "SH-01", "status": "IDLE", "batteryPercent": 87})
+            self.assertEqual(
+                self.client.get("/api/shuttle/").json(), {"id": "SH-01", "status": "IDLE", "batteryPercent": 87}
+            )
 
     def test_seed_adds_sample_pallets_once(self):
         env = {

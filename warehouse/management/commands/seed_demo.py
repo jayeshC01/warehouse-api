@@ -64,7 +64,7 @@ class Command(BaseCommand):
             raise CommandError("Set these environment variables before seeding: " + ", ".join(missing))
 
         usernames = [os.environ[username_var].strip() for _, username_var, _ in DEMO_ACCOUNTS]
-        for (_, username_var, _), username in zip(DEMO_ACCOUNTS, usernames):
+        for (_, username_var, _), username in zip(DEMO_ACCOUNTS, usernames, strict=True):
             if not re.match(USERNAME_PATTERN, username):
                 raise CommandError(f"{username_var}: use {USERNAME_RULE}.")
         # Usernames are unique ignoring case, as in the users table
@@ -77,7 +77,7 @@ class Command(BaseCommand):
                 raise CommandError(f"{password_var}: {' '.join(violations)}")
 
         demo_users = {}
-        for (role, _, password_var), username in zip(DEMO_ACCOUNTS, usernames):
+        for (role, _, password_var), username in zip(DEMO_ACCOUNTS, usernames, strict=True):
             password = os.environ[password_var]
             user = User.objects.select_for_update().filter(username__iexact=username).first()
             if user is None:

@@ -17,6 +17,8 @@ auditor dashboard with 7-day occupancy history.
   requires login unless explicitly public. → [Role access](#role-access)
 - **Login lockout** (rate limiting): 3 failed attempts for a username from one IP lock it for 60 seconds;
   a forged `X-Forwarded-For` can't get around it. → [Authentication](#authentication)
+- **Request rate limits**: 30 requests/min per IP before login and 100/min per user after
+  (`429 RATE_LIMITED` with `Retry-After`), shared by all server processes. → [HTTP hardening](#http-hardening)
 - **Password policy** 12-128 characters, no spaces, with a message naming the exact rule broken; passwords
   hashed with PBKDF2, tokens stored only as SHA-256 hashes.
 - **HTTP hardening**: `Cache-Control: no-store`, 64 KB body limit, JSON only, CORS limited to the UI,
@@ -50,7 +52,8 @@ auditor dashboard with 7-day occupancy history.
 - **Health check** that verifies the database (`/health/`).
 - **Versioned SQL migrations** (Flyway style) and a **re-runnable seed** with demo accounts and sample
   history. → [Database](#database)
-- **Tests and CI**: 61 tests, including threaded concurrency tests, run by GitHub Actions on SQLite and PostgreSQL. → [Tests](#tests)
+- **Tests and CI**: 62 tests, including threaded concurrency tests, run by GitHub Actions on SQLite and
+  PostgreSQL with a coverage minimum, plus lint, a dependency vulnerability audit and Dependabot. → [Tests](#tests)
 
 ## First-time local setup
 
@@ -140,6 +143,7 @@ database in a Docker volume. Restarting repeats migrate and seed safely.
 | `DATABASE_URL` | Hosted PostgreSQL, e.g. `postgres://user:pass@host:5432/db` (needs `requirements-prod.txt`) |
 | `WEB_CONCURRENCY` | gunicorn worker processes in the Docker image (default 2) |
 | `PORT` | Port the Docker image listens on (default 8000; set by most hosts) |
+| `THROTTLE_ANON_RATE`, `THROTTLE_USER_RATE` | Request limits per IP before login and per user (default `30/min`, `100/min`) |
 | `IN_PROCESS_SCHEDULER=false` | Turn off the cleanup thread when the host's cron runs `python manage.py daily_cleanup` |
 
 `evaluation.json` tells the evaluator to run `seed_demo` and to use `/health/` as the ready check.
@@ -306,7 +310,8 @@ Every error has the same body, built by the global handler in `warehouse/resourc
  "requestId": "6f2d6a31-..."}
 ```
 
-`code` is a stable value for clients and the HTTP status carries the status. Unexpected errors return
+`code` is a stable value for clients and the HTTP status carries the status. Rate limits answer
+`429 LOGIN_LOCKED` (failed logins) or `429 RATE_LIMITED` (too many requests), both with `Retry-After`. Unexpected errors return
 `500 SERVER_ERROR` with a generic message; the details go only to the log.
 
 ## Logging
@@ -354,6 +359,11 @@ request, `grep "Failed login"` for password guessing. Logging is configured in `
 - Request bodies over 64 KB are refused with `413 PAYLOAD_TOO_LARGE` before they are read. A chunked body
   (no `Content-Length`) can't be measured up front, so it is refused with `411 LENGTH_REQUIRED`.
 - `page` is capped at 100,000 so a huge value gives `400`, not a database error.
+- Request rate limits (DRF throttling): 30/min per client IP for requests without a login, 100/min per
+  user after login, set by `THROTTLE_ANON_RATE` / `THROTTLE_USER_RATE`. Over the limit: `429 RATE_LIMITED`
+  with `Retry-After`. Counts are kept in Django's database cache (`cache_entries`), so they hold across
+  workers. The limits are well above normal use (the UI polls the map every few seconds) and stop runaway
+  clients and floods; the health check isn't limited.
 - Only JSON is accepted and returned. CORS allows only the configured UI origins, the headers
   `Authorization`, `Content-Type`, `Idempotency-Key`, `X-Request-Id`, and lets the UI read
   `X-Request-Id`, `Retry-After` and `Idempotent-Replayed`.
@@ -377,6 +387,7 @@ them in order and records them. The SQL runs unchanged on SQLite and PostgreSQL.
 | `V1.6__create_idempotency_keys_table.sql` | `idempotency_keys`: user, key, request hash, stored response |
 | `V2__add_version_to_users.sql` | adds `users.version` for optimistic locking (a change, so a new version) |
 | `V3__create_login_attempts_table.sql` | `login_attempts`: failed-login count and lock time per username + IP |
+| `V4__create_cache_table.sql` | `cache_entries`: Django's database cache, used for request rate limits |
 
 Demo accounts and sample pallets are not in the SQL: passwords come from the `EVAL_*` variables and the
 sample dates are relative to the setup day, so `seed_demo` creates them.
@@ -388,17 +399,20 @@ warehouse-api/
 ├── manage.py
 ├── requirements.txt              Django, DRF, CORS, dj-database-url (local and evaluation)
 ├── requirements-prod.txt         + PostgreSQL driver and gunicorn (hosted)
+├── requirements-dev.txt          + ruff, pip-audit, coverage (CI and local checks)
+├── ruff.toml, .coveragerc        lint rules; coverage settings (minimum 90%)
 ├── .env.example                  variable names with placeholder values
 ├── evaluation.json               setup command and ready path for the evaluator
 ├── Dockerfile, docker-compose.yml, .dockerignore
-├── .github/workflows/tests.yml   CI: checks and tests on SQLite and PostgreSQL
+├── .github/workflows/tests.yml   CI: lint, dependency audit, tests with coverage on SQLite and PostgreSQL
+├── .github/dependabot.yml        weekly update PRs for pip packages, GitHub Actions and the Docker image
 ├── config/                       Django project
 │   ├── settings.py               database, security, CORS, logging
 │   ├── urls.py                   every route
 │   └── wsgi.py                   server entry point; starts the cleanup thread
 └── warehouse/                    the application
     ├── db/
-    │   ├── migration/            versioned SQL (V1.1 … V1.6, V2, V3)
+    │   ├── migration/            versioned SQL (V1.1 … V1.6, V2 … V4)
     │   └── flyway.py             runs a SQL file from a Django migration
     ├── migrations/               one thin migration per SQL file
     ├── models.py                 registers the models with Django
@@ -435,13 +449,29 @@ response class → JSON. Any exception on the way ends in the global error handl
 python manage.py test
 ```
 
-61 tests covering login and lockout, roles on every route, user administration, version checks on every
-user change, load/unload rules, stale-map unloads, idempotent retries, the dashboard history, seeding and
-the HTTP filters.
+62 tests covering login and lockout, request rate limits, roles on every route, user administration,
+version checks on every user change, load/unload rules, stale-map unloads, idempotent retries, the
+dashboard history, seeding and the HTTP filters.
 
 `test_concurrency` starts requests at the same moment on separate threads and database connections
 (`TransactionTestCase` with a `threading.Barrier`): two admins changing one user, three wrong passwords
-counted together, `ravi` / `RAVI` created together, two loads into one cell, a double-clicked load with one idempotency key, and two unloads of one
-pallet. On SQLite the test database is a file (`test_db.sqlite3`, removed afterwards) so threads get real
-locking. GitHub Actions
-(`.github/workflows/tests.yml`) runs them on SQLite and PostgreSQL on every push.
+counted together, `ravi` / `RAVI` created together, two loads into one cell, a double-clicked load with
+one idempotency key, and two unloads of one pallet. On SQLite the test database is a file
+(`test_db.sqlite3`, removed afterwards) so threads get real locking.
+
+### CI
+
+GitHub Actions (`.github/workflows/tests.yml`) runs on every push and pull request:
+
+- **quality**: `ruff check .` (lint rules in `ruff.toml`) and `pip-audit -r requirements-prod.txt` (known
+  vulnerabilities in the pinned dependencies);
+- **test (sqlite, postgres)**: `manage.py check`, a check that models and migrations match, and the tests
+  under `coverage`; the job fails if coverage drops below 90% (currently 95%).
+
+Dependabot opens weekly pull requests for new versions of the pip packages, the GitHub Actions and the
+Docker base image. The same checks locally:
+
+```bash
+pip install -r requirements-dev.txt
+ruff check . && pip-audit -r requirements-prod.txt && coverage run manage.py test && coverage report
+```

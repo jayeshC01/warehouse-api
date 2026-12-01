@@ -66,7 +66,9 @@ def _recent_activity() -> list[ActivityResponse]:
         for p in pallets.order_by("-loaded_at")[:RECENT_ACTIVITY_LIMIT]
     ]
     unloads = [
-        ActivityResponse("UNLOAD", p.pallet_number, p.product_name, p.location_id, p.unloaded_at, p.unloaded_by.username)
+        ActivityResponse(
+            "UNLOAD", p.pallet_number, p.product_name, p.location_id, p.unloaded_at, p.unloaded_by.username
+        )
         for p in pallets.filter(unloaded_at__isnull=False).order_by("-unloaded_at")[:RECENT_ACTIVITY_LIMIT]
     ]
     return sorted(loads + unloads, key=lambda event: event.at, reverse=True)[:RECENT_ACTIVITY_LIMIT]

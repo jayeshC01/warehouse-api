@@ -4,11 +4,13 @@ from datetime import timedelta
 from io import StringIO
 from unittest import mock
 
+from django.core.cache import cache
 from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 from rest_framework.test import APITestCase
+from rest_framework.throttling import UserRateThrottle
 
 from warehouse.model.constants.user_constants import AccountStatus, Role
 from warehouse.model.db.auth_token import AuthToken
@@ -35,12 +37,15 @@ class AuthTestCase(APITestCase):
 
     def setUp(self):
         LoginAttempt.objects.all().delete()
+        cache.clear()
 
     def login(self, username, password=PASSWORD):
         return self.client.post("/api/auth/login/", {"username": username, "password": password}, format="json")
 
     def token_of(self, user) -> str:
-        LoginAttempt.objects.all().delete()  # Logins made only to get a token shouldn't count towards the lockout
+        # Logins made only to get a token shouldn't count towards the lockout or the request limits
+        LoginAttempt.objects.all().delete()
+        cache.clear()
         response = self.login(user.username)
         self.assertEqual(response.status_code, 200, response.content)
         return response.json()["token"]
@@ -170,7 +175,9 @@ class AuthTest(AuthTestCase):
     def test_seed_creates_the_three_demo_accounts_that_can_log_in(self):
         output = self.seed()
         demo_roles = dict(User.objects.filter(username__startswith="demo_").values_list("username", "role"))
-        self.assertEqual(demo_roles, {"demo_admin": "ADMIN", "demo_auditor": "AUDITOR", "demo_technician": "TECHNICIAN"})
+        self.assertEqual(
+            demo_roles, {"demo_admin": "ADMIN", "demo_auditor": "AUDITOR", "demo_technician": "TECHNICIAN"}
+        )
         self.assertEqual(self.login("demo_auditor", "auditor-pass-123456").status_code, 200)
         self.assertNotIn("pass-123456", output)
 
@@ -211,7 +218,8 @@ class AuthTest(AuthTestCase):
         self.assertFalse(User.objects.filter(username__istartswith="demo").exists())
 
     def test_validation_errors_of_any_shape_become_a_400(self):
-        for detail in [{"field": "plain string"}, {"field": {"nested": ["inner message"]}}, ["top level"], {"field": []}]:
+        details = [{"field": "plain string"}, {"field": {"nested": ["inner message"]}}, ["top level"], {"field": []}]
+        for detail in details:
             with self.subTest(detail=detail):
                 response = error_handler.handle(ValidationError(detail))
                 self.assertEqual(response.status_code, 400)
@@ -239,6 +247,14 @@ class AuthTest(AuthTestCase):
         self.assertEqual(list(AuthToken.objects.values_list("user__username", flat=True)), ["tech1"])
         self.use_token(expired)
         self.assertEqual(self.client.get("/api/auth/me/").status_code, 401)
+
+    def test_too_many_requests_are_refused_with_retry_after(self):
+        self.use_token_of(self.auditor)
+        with mock.patch.dict(UserRateThrottle.THROTTLE_RATES, {"user": "2/min"}):
+            responses = [self.client.get("/api/auth/me/") for _ in range(3)]
+        self.assertEqual([r.status_code for r in responses], [200, 200, 429])
+        self.assertEqual(responses[2].json()["code"], "RATE_LIMITED")
+        self.assertTrue(1 <= int(responses[2]["Retry-After"]) <= 60)
 
     def test_api_responses_are_not_cached(self):
         response = self.login("tech1")

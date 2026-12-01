@@ -1,0 +1,5 @@
+# CI and local checks: lint, dependency audit, coverage
+-r requirements-prod.txt
+ruff==0.17.6
+pip-audit==2.10.1
+coverage==7.18.0

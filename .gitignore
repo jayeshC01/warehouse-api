@@ -8,3 +8,4 @@ __pycache__/
 !.env.example
 .DS_Store
 test_db.sqlite3
+.coverage

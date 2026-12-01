@@ -6,7 +6,7 @@ survives restarts.
 """
 
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from django.db import transaction
 from rest_framework.throttling import BaseThrottle
@@ -29,7 +29,7 @@ def _key(username: str, ip: str) -> str:
 
 
 def _now() -> datetime:
-    return datetime.fromtimestamp(time.time(), tz=timezone.utc)
+    return datetime.fromtimestamp(time.time(), tz=UTC)
 
 
 def ensure_not_locked(username: str, ip: str) -> None:

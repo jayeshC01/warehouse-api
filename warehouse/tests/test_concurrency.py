@@ -1,5 +1,6 @@
 import threading
 
+from django.core.cache import cache
 from django.db import connection
 from django.test import TransactionTestCase
 from rest_framework.test import APIClient
@@ -19,6 +20,7 @@ class ConcurrencyTest(TransactionTestCase):
     """Two requests started at the same moment, each on its own thread and database connection."""
 
     def setUp(self):
+        cache.clear()
         self.admin = create_user("admin1", Role.ADMIN)
         self.technician = create_user("tech1", Role.TECHNICIAN)
 
@@ -102,14 +104,18 @@ class ConcurrencyTest(TransactionTestCase):
     def test_two_unloads_of_one_pallet_remove_it_once(self):
         first, second = self.client_for(self.technician), self.client_for(self.admin)
         pallet_id = self.load(first, "D4", "P-5")().json()["pallet"]["id"]
-        unload = lambda c: lambda: c.post("/api/locations/D4/unload/", {"palletId": pallet_id}, format="json")
+        def unload(client):
+            return lambda: client.post("/api/locations/D4/unload/", {"palletId": pallet_id}, format="json")
+
         responses = self.at_once(unload(first), unload(second))
         self.assertEqual(sorted(r.status_code for r in responses), [200, 409])
         self.assertEqual(Pallet.objects.get(pk=pallet_id).status, "UNLOADED")
 
     def test_parallel_wrong_passwords_are_all_counted_towards_the_lockout(self):
-        attempt = lambda: APIClient().post("/api/auth/login/", {"username": "tech1", "password": "wrong-password-x"},
-                                           format="json")
+        def attempt():
+            return APIClient().post("/api/auth/login/", {"username": "tech1", "password": "wrong-password-x"},
+                                    format="json")
+
         self.assertEqual([r.status_code for r in self.at_once(attempt, attempt, attempt)], [401, 401, 401])
         response = APIClient().post("/api/auth/login/", {"username": "tech1", "password": PASSWORD}, format="json")
         self.assertEqual((response.status_code, response.json()["code"]), (429, "LOGIN_LOCKED"))

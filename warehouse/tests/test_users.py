@@ -81,7 +81,9 @@ class UserAdminTest(AuthTestCase):
         }
         for password, message in cases.items():
             with self.subTest(password=password[:20]):
-                response = self.client.put(f"/api/users/{self.technician.id}/password/", {"password": password, "version": 0}, format="json")
+                response = self.client.put(
+                    f"/api/users/{self.technician.id}/password/", {"password": password, "version": 0}, format="json"
+                )
                 self.assertEqual((response.status_code, response.json()["message"]), (400, message))
 
     def test_database_rejects_usernames_that_differ_only_in_case(self):
@@ -89,7 +91,9 @@ class UserAdminTest(AuthTestCase):
             User.objects.create(username="TECH1", password_hash="x", role=Role.AUDITOR, status="ACTIVE")
 
     def test_change_role_applies_to_the_users_next_request(self):
-        response = self.client.patch(f"/api/users/{self.technician.id}/role/", {"role": "AUDITOR", "version": 0}, format="json")
+        response = self.client.patch(
+            f"/api/users/{self.technician.id}/role/", {"role": "AUDITOR", "version": 0}, format="json"
+        )
         self.assertEqual(response.json()["role"], "AUDITOR")
 
         self.use_token_of(self.technician)
@@ -97,14 +101,18 @@ class UserAdminTest(AuthTestCase):
 
     def test_block_ends_sessions_and_unblock_restores_access(self):
         technician_token = self.token_of(self.technician)
-        self.assertEqual(self.client.post(f"/api/users/{self.technician.id}/block/", {"version": 0}, format="json").json()["status"], "BLOCKED")
+        blocked = self.client.post(f"/api/users/{self.technician.id}/block/", {"version": 0}, format="json")
+        self.assertEqual(blocked.json()["status"], "BLOCKED")
 
         self.use_token(technician_token)
         self.assertEqual(self.client.get("/api/auth/me/").status_code, 401)
         self.assertEqual(self.login("tech1").json()["code"], "ACCOUNT_BLOCKED")
 
         self.use_token_of(self.admin)
-        self.assertEqual(self.client.post(f"/api/users/{self.technician.id}/unblock/", {"version": self.version(self.technician)}, format="json").json()["status"], "ACTIVE")
+        unblocked = self.client.post(
+            f"/api/users/{self.technician.id}/unblock/", {"version": self.version(self.technician)}, format="json"
+        )
+        self.assertEqual(unblocked.json()["status"], "ACTIVE")
         self.assertEqual(self.login("tech1").status_code, 200)
 
     def test_password_reset_ends_sessions_and_the_new_password_works(self):
@@ -123,7 +131,9 @@ class UserAdminTest(AuthTestCase):
         for method, path in [("post", "block/"), ("post", "unblock/"), ("patch", "role/"), ("put", "password/")]:
             with self.subTest(path=path):
                 response = getattr(self.client, method)(
-                    f"/api/users/{self.admin.id}/{path}", {"role": "AUDITOR", "password": NEW_PASSWORD, "version": 0}, format="json"
+                    f"/api/users/{self.admin.id}/{path}",
+                    {"role": "AUDITOR", "password": NEW_PASSWORD, "version": 0},
+                    format="json",
                 )
                 self.assertEqual(response.json()["code"], "ADMIN_ACCOUNT_PROTECTED")
 

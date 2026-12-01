@@ -4,6 +4,7 @@ converted to an ErrorResponse; the most specific handler for the exception type 
 """
 
 import logging
+import math
 from dataclasses import asdict
 
 from django.db import DatabaseError, IntegrityError
@@ -67,6 +68,7 @@ class ErrorHandler:
             exceptions.ValidationError: self.handle_validation_failed,
             exceptions.ParseError: self.handle_malformed_body,
             exceptions.NotFound: self.handle_not_found,
+            exceptions.Throttled: self.handle_rate_limited,
             Http404: self.handle_not_found,
             IntegrityError: self.handle_data_integrity_violation,
             DatabaseError: self.handle_database_error,
@@ -95,6 +97,13 @@ class ErrorHandler:
             headers={"Retry-After": str(exc.retry_after)},
         )
 
+    def handle_rate_limited(self, exc: exceptions.Throttled):
+        retry_after = math.ceil(exc.wait or 1)
+        return self._error(
+            429, "RATE_LIMITED", f"Too many requests. Try again in {retry_after} seconds.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
     def handle_not_authenticated(self, exc):
         return self._error(401, "NOT_AUTHENTICATED", "Authentication required. Please log in.")
 
@@ -117,7 +126,9 @@ class ErrorHandler:
         return self._error(404, "LOCATION_NOT_FOUND", "Location not found. Use A1 to E5.")
 
     def handle_not_a_storage_location(self, exc):
-        return self._error(409, "NOT_A_STORAGE_LOCATION", "A1 is the transfer point; pallets can't be stored or unloaded there.")
+        return self._error(
+            409, "NOT_A_STORAGE_LOCATION", "A1 is the transfer point; pallets can't be stored or unloaded there."
+        )
 
     def handle_location_occupied(self, exc):
         return self._error(409, "LOCATION_OCCUPIED", "That location already holds a pallet. Choose a free location.")
@@ -126,10 +137,14 @@ class ErrorHandler:
         return self._error(409, "LOCATION_EMPTY", "That location has no pallet to unload.")
 
     def handle_pallet_already_in_stock(self, exc: PalletAlreadyInStockException):
-        return self._error(409, "PALLET_ALREADY_IN_STOCK", f"A pallet with that {exc.field} is already in the warehouse.")
+        return self._error(
+            409, "PALLET_ALREADY_IN_STOCK", f"A pallet with that {exc.field} is already in the warehouse."
+        )
 
     def handle_pallet_changed(self, exc):
-        return self._error(409, "PALLET_CHANGED", "The pallet at that location has changed. Refresh the map and try again.")
+        return self._error(
+            409, "PALLET_CHANGED", "The pallet at that location has changed. Refresh the map and try again."
+        )
 
     def handle_shuttle_not_found(self, exc):
         return self._error(404, "SHUTTLE_NOT_FOUND", "No shuttle is configured.")
@@ -146,7 +161,9 @@ class ErrorHandler:
         return self._error(411, "LENGTH_REQUIRED", "Send the request body with a Content-Length header.")
 
     def handle_idempotency_key_reused(self, exc):
-        return self._error(422, "IDEMPOTENCY_KEY_REUSED", "This Idempotency-Key was already used for a different request.")
+        return self._error(
+            422, "IDEMPOTENCY_KEY_REUSED", "This Idempotency-Key was already used for a different request."
+        )
 
     def handle_malformed_body(self, exc):
         return self._error(400, "MALFORMED_BODY", "Malformed request body. Please check the request and try again.")
@@ -164,7 +181,9 @@ class ErrorHandler:
 
     def handle_database_error(self, exc):
         logger.error("Database error", exc_info=exc)
-        return self._error(503, "SERVICE_UNAVAILABLE", "The database is temporarily unavailable. Please try again later.")
+        return self._error(
+            503, "SERVICE_UNAVAILABLE", "The database is temporarily unavailable. Please try again later."
+        )
 
     def handle_unexpected(self, exc):
         logger.error("Unhandled exception", exc_info=exc)

@@ -11,8 +11,8 @@ import hashlib
 import json
 import logging
 import re
+from collections.abc import Callable
 from datetime import timedelta
-from typing import Callable
 
 from django.db import IntegrityError, transaction
 from django.utils import timezone

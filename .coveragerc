@@ -1,0 +1,12 @@
+[run]
+source = warehouse, config
+omit =
+    warehouse/migrations/*
+    warehouse/tests/*
+    config/asgi.py
+
+[report]
+show_missing = true
+skip_covered = true
+
+fail_under = 90
