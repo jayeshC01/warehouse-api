@@ -17,7 +17,7 @@ auditor dashboard with 7-day occupancy history.
   requires login unless explicitly public. → [Role access](#role-access)
 - **Login lockout** (rate limiting): 3 failed attempts for a username from one IP lock it for 60 seconds;
   a forged `X-Forwarded-For` can't get around it. → [Authentication](#authentication)
-- **Request rate limits**: 30 requests/min per IP before login and 100/min per user after
+- **Request rate limits**: 120 requests/min per IP before login and 100/min per user after
   (`429 RATE_LIMITED` with `Retry-After`), shared by all server processes. → [HTTP hardening](#http-hardening)
 - **Password policy** 12-128 characters, no spaces, with a message naming the exact rule broken; passwords
   hashed with PBKDF2, tokens stored only as SHA-256 hashes.
@@ -52,7 +52,7 @@ auditor dashboard with 7-day occupancy history.
 - **Health check** that verifies the database (`/health/`).
 - **Versioned SQL migrations** (Flyway style) and a **re-runnable seed** with demo accounts and sample
   history. → [Database](#database)
-- **Tests and CI**: 62 tests, including threaded concurrency tests, run by GitHub Actions on SQLite and
+- **Tests and CI**: 63 tests, including threaded concurrency tests, run by GitHub Actions on SQLite and
   PostgreSQL with a coverage minimum, plus lint, a dependency vulnerability audit and Dependabot. → [Tests](#tests)
 
 ## First-time local setup
@@ -143,7 +143,7 @@ database in a Docker volume. Restarting repeats migrate and seed safely.
 | `DATABASE_URL` | Hosted PostgreSQL, e.g. `postgres://user:pass@host:5432/db` (needs `requirements-prod.txt`) |
 | `WEB_CONCURRENCY` | gunicorn worker processes in the Docker image (default 2) |
 | `PORT` | Port the Docker image listens on (default 8000; set by most hosts) |
-| `THROTTLE_ANON_RATE`, `THROTTLE_USER_RATE` | Request limits per IP before login and per user (default `30/min`, `100/min`) |
+| `THROTTLE_ANON_RATE`, `THROTTLE_USER_RATE` | Request limits per IP before login and per user (default `120/min`, `100/min`) |
 | `IN_PROCESS_SCHEDULER=false` | Turn off the cleanup thread when the host's cron runs `python manage.py daily_cleanup` |
 
 `evaluation.json` tells the evaluator to run `seed_demo` and to use `/health/` as the ready check.
@@ -359,11 +359,13 @@ request, `grep "Failed login"` for password guessing. Logging is configured in `
 - Request bodies over 64 KB are refused with `413 PAYLOAD_TOO_LARGE` before they are read. A chunked body
   (no `Content-Length`) can't be measured up front, so it is refused with `411 LENGTH_REQUIRED`.
 - `page` is capped at 100,000 so a huge value gives `400`, not a database error.
-- Request rate limits (DRF throttling): 30/min per client IP for requests without a login, 100/min per
+- Request rate limits (DRF throttling): 120/min per client IP for requests without a login, 100/min per
   user after login, set by `THROTTLE_ANON_RATE` / `THROTTLE_USER_RATE`. Over the limit: `429 RATE_LIMITED`
   with `Retry-After`. Counts are kept in Django's database cache (`cache_entries`), so they hold across
   workers. The limits are well above normal use (the UI polls the map every few seconds) and stop runaway
-  clients and floods; the health check isn't limited.
+  clients and floods; the health check isn't limited. The per-IP limit is deliberately higher than the
+  per-user one: password guessing is already stopped by the per-username lockout, and many people (or an
+  automated test suite) can sign in from one IP.
 - Only JSON is accepted and returned. CORS allows only the configured UI origins, the headers
   `Authorization`, `Content-Type`, `Idempotency-Key`, `X-Request-Id`, and lets the UI read
   `X-Request-Id`, `Retry-After` and `Idempotent-Replayed`.
@@ -449,14 +451,14 @@ response class → JSON. Any exception on the way ends in the global error handl
 python manage.py test
 ```
 
-62 tests covering login and lockout, request rate limits, roles on every route, user administration,
+63 tests covering login and lockout, request rate limits, roles on every route, user administration,
 version checks on every user change, load/unload rules, stale-map unloads, idempotent retries, the
 dashboard history, seeding and the HTTP filters.
 
 `test_concurrency` starts requests at the same moment on separate threads and database connections
 (`TransactionTestCase` with a `threading.Barrier`): two admins changing one user, three wrong passwords
 counted together, `ravi` / `RAVI` created together, two loads into one cell, a double-clicked load with
-one idempotency key, and two unloads of one pallet. On SQLite the test database is a file
+one idempotency key, two unloads of one pallet, and a login racing a password reset. On SQLite the test database is a file
 (`test_db.sqlite3`, removed afterwards) so threads get real locking.
 
 ### CI

@@ -119,3 +119,23 @@ class ConcurrencyTest(TransactionTestCase):
         self.assertEqual([r.status_code for r in self.at_once(attempt, attempt, attempt)], [401, 401, 401])
         response = APIClient().post("/api/auth/login/", {"username": "tech1", "password": PASSWORD}, format="json")
         self.assertEqual((response.status_code, response.json()["code"]), (429, "LOGIN_LOCKED"))
+
+    def test_login_racing_a_password_reset_never_leaves_a_working_session(self):
+        admin = self.client_for(self.admin)
+
+        def login():
+            return APIClient().post("/api/auth/login/", {"username": "tech1", "password": PASSWORD}, format="json")
+
+        def reset():
+            return admin.put(f"/api/users/{self.technician.id}/password/", {"password": NEW_PASSWORD, "version": 0},
+                             format="json")
+
+        login_response, reset_response = self.at_once(login, reset)
+        self.assertEqual(reset_response.status_code, 204)
+        if login_response.status_code == 200:
+            # The login won the race; the reset must have revoked its token
+            client = APIClient()
+            client.credentials(HTTP_AUTHORIZATION=f"Token {login_response.json()['token']}")
+            self.assertEqual(client.get("/api/auth/me/").status_code, 401)
+        else:
+            self.assertEqual(login_response.json()["code"], "INVALID_CREDENTIALS")
